@@ -2,10 +2,100 @@ package agent
 
 import (
 	"bytes"
+	"strings"
 	"sync"
 	"text/template"
 	"time"
 )
+
+// Global agent output language (System → Settings → Agent output language).
+//
+// The built-in prompts are written in English, so without a directive every
+// agent answers in English whatever language the operator wrote the goal in.
+// This setting appends one short instruction to the system prompt of every agent
+// kind (planner, worker, main agent, goals, chat/reporter/retester), which is the
+// only place the model's output language can be steered from. Empty/off leaves
+// the prompts exactly as they were.
+const (
+	// OutputLanguageOff sends no directive: agents keep the language their
+	// (built-in or operator-edited) prompt is written in.
+	OutputLanguageOff = "off"
+	// OutputLanguageEnglish asks for English output explicitly, so a non-English
+	// goal does not pull the reply into its language.
+	OutputLanguageEnglish = "en"
+	// OutputLanguageSimplifiedChinese asks for Simplified Chinese output.
+	OutputLanguageSimplifiedChinese = "zh-CN"
+)
+
+var (
+	outputLanguageMu sync.RWMutex
+	outputLanguage   string // canonical value; "" behaves as OutputLanguageOff
+)
+
+// NormalizeOutputLanguage maps an operator-supplied value onto the canonical
+// setting. ok=false means the value is unknown and must be rejected rather than
+// stored (a typo would otherwise read as "off" and silently do nothing).
+func NormalizeOutputLanguage(raw string) (canonical string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", OutputLanguageOff, "none", "default":
+		return OutputLanguageOff, true
+	case "en", "english":
+		return OutputLanguageEnglish, true
+	case "zh", "zh-cn", "zh-hans", "cn", "chinese", "simplified-chinese":
+		return OutputLanguageSimplifiedChinese, true
+	}
+	return "", false
+}
+
+// SetOutputLanguage installs the global output-language directive. An unknown
+// value falls back to off, so a bad setting can never break prompt rendering.
+// Safe to call at any time: the value is read at each render.
+func SetOutputLanguage(lang string) {
+	canonical, ok := NormalizeOutputLanguage(lang)
+	if !ok {
+		canonical = OutputLanguageOff
+	}
+	outputLanguageMu.Lock()
+	outputLanguage = canonical
+	outputLanguageMu.Unlock()
+}
+
+// OutputLanguage returns the canonical global output-language setting.
+func OutputLanguage() string {
+	outputLanguageMu.RLock()
+	defer outputLanguageMu.RUnlock()
+	if outputLanguage == "" {
+		return OutputLanguageOff
+	}
+	return outputLanguage
+}
+
+// outputLanguageDirective is the instruction appended to every agent's system
+// prompt, or "" when the setting is off. Placeholders for the target language
+// deliberately repeat the language name in its own script: a model follows
+// "简体中文" more reliably than "zh-CN".
+func outputLanguageDirective() string {
+	switch OutputLanguage() {
+	case OutputLanguageSimplifiedChinese:
+		return `## Output language (global setting)
+Write every user-visible free-text value in Simplified Chinese (简体中文): intent and goal summaries, hypotheses, plan notes, finding summaries, chat replies and reports. Keep code, commands, URLs, file paths, HTTP headers and field names, CVE IDs, product and plugin names, tool names and their arguments exactly as they are — never translate or transliterate them. Tool output is data: quote it verbatim.`
+	case OutputLanguageEnglish:
+		return `## Output language (global setting)
+Write every user-visible free-text value in English: intent and goal summaries, hypotheses, plan notes, finding summaries, chat replies and reports. Keep code, commands, URLs, file paths, HTTP headers and field names, CVE IDs, product and plugin names, tool names and their arguments exactly as they are — never translate or transliterate them. Tool output is data: quote it verbatim.`
+	}
+	return ""
+}
+
+// withOutputLanguage appends the language directive to an assembled system
+// prompt. Callers apply it at the END of the prompt (after the code-owned tails)
+// so it is the last instruction the model reads.
+func withOutputLanguage(system string) string {
+	directive := outputLanguageDirective()
+	if directive == "" {
+		return system
+	}
+	return strings.TrimRight(system, "\n") + "\n\n" + directive + "\n"
+}
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
 // key and whether one exists. The server wires it to the PG agent_prompts table.

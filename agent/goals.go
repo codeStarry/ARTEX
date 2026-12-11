@@ -169,6 +169,8 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
 	}
+	// The global output-language directive goes last (see outputLanguageDirective).
+	sys = withOutputLanguage(sys)
 	userMsg := "Task goal:\n" + trimmedGoal
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\nTask description (background information, may include target scope / flag count / engagement notes; for reference only — do not invent anything it does not mention):\n" + d

@@ -1130,7 +1130,12 @@ export interface Settings {
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
   // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
   noise_profile?: NoiseProfileName;
+  // Global agent output language: one instruction appended to every agent's system
+  // prompt. Off keeps the prompt's own language (built-in prompts are English).
+  agent_output_language?: AgentOutputLanguage;
 }
+
+export type AgentOutputLanguage = "off" | "en" | "zh-CN";
 
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 

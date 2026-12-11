@@ -663,6 +663,12 @@ reach, for example `http://host.docker.internal:3425/v1` with Magpie listening o
 add the exact `host:port` to `ARTEX_LLM_PRIVATE_ENDPOINTS` (for example
 `ARTEX_LLM_PRIVATE_ENDPOINTS=host.docker.internal:3425`). The same rule applies to Ollama.
 
+**Agent output language**: the built-in prompts are English, so agents answer in English by
+default. **System → Settings → Agent output language** appends one instruction to every agent's
+system prompt (planner, worker, main agent, goals, chat and reports): *Off* keeps each prompt's own
+language, *Simplified Chinese* or *English* fixes it. Code, commands, URLs, CVE IDs and tool output
+are never translated. It applies from each agent's next run, with no restart.
+
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append
 `/chat/completions` (or `/responses` for `openai-responses`), so their base **does** end in `/v1`

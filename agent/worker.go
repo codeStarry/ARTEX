@@ -469,7 +469,10 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	staticPart = body + untrustedContentTail(body) + workerTrafficBlock(caCert != "")
+	// The global output-language directive ends the static part: it is the last
+	// instruction before the volatile per-intent block, and it stays inside the
+	// cached prefix so sibling workers share it byte for byte.
+	staticPart = withOutputLanguage(body + untrustedContentTail(body) + workerTrafficBlock(caCert != ""))
 	dynamicHead = workerArtifactSpec(runDir) + noiseProfileBlock()
 	return staticPart, dynamicHead
 }

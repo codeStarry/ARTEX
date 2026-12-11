@@ -3,7 +3,9 @@ package server
 import (
 	"log"
 	"net/http"
+	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 )
@@ -29,4 +31,24 @@ func startupNoiseProfile(pg *db.DB) egress.Profile {
 func (s *Server) noiseStatus(w http.ResponseWriter, r *http.Request) {
 	g := egress.Current()
 	writeJSON(w, 200, map[string]any{"profile": g.Profile().Name, "hosts": g.Snapshot()})
+}
+
+// startupAgentOutputLanguage is the output-language setting to apply at startup:
+// the stored agent_output_language when it is a recognized value, else off (the
+// built-in prompts are English, so "off" preserves the historical behavior).
+func startupAgentOutputLanguage(pg *db.DB) string {
+	v, ok, err := pg.GetSetting(settingAgentOutputLanguage)
+	if err != nil {
+		log.Printf("[agent] read %s setting: %v; using off", settingAgentOutputLanguage, err)
+		return agent.OutputLanguageOff
+	}
+	if !ok || strings.TrimSpace(v) == "" {
+		return agent.OutputLanguageOff
+	}
+	canonical, valid := agent.NormalizeOutputLanguage(v)
+	if !valid {
+		log.Printf("[agent] stored %s=%q is not off, en or zh-CN; using off", settingAgentOutputLanguage, v)
+		return agent.OutputLanguageOff
+	}
+	return canonical
 }

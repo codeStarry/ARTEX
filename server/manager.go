@@ -354,6 +354,10 @@ const (
 	// Target noise profile (off|quiet|balanced|aggressive). When stored it wins over
 	// ARTEX_NOISE_PROFILE, which stays the fallback; applied at startup and on PUT.
 	settingNoiseProfile = "noise_profile"
+	// settingAgentOutputLanguage is the global agent output language (off|en|zh-CN).
+	// Applied at startup and on PUT; every agent reads it when it renders its
+	// system prompt, so a change takes effect on the next run without a rebuild.
+	settingAgentOutputLanguage = "agent_output_language"
 	// settingTriageProfile names an llm_profiles row that serves the decision-model
 	// (/v1/systemone) contract: the triage client for closed-list judgements such as
 	// the duplicate check in report_finding. Empty or 0 = triage off (main model
@@ -414,6 +418,37 @@ func (m *Manager) Workers() int {
 		return defaultWorkers
 	}
 	return n
+}
+
+// AgentOutputLanguage returns the canonical global agent output language
+// (agent.OutputLanguageOff when unset or unreadable).
+func (m *Manager) AgentOutputLanguage() string {
+	if m.pg == nil {
+		return agent.OutputLanguageOff
+	}
+	v, _, err := m.pg.GetSetting(settingAgentOutputLanguage)
+	if err != nil {
+		return agent.OutputLanguageOff
+	}
+	canonical, ok := agent.NormalizeOutputLanguage(v)
+	if !ok {
+		return agent.OutputLanguageOff
+	}
+	return canonical
+}
+
+// SetAgentOutputLanguage persists the global agent output language and applies it
+// to every prompt rendered from now on. Unknown values are rejected.
+func (m *Manager) SetAgentOutputLanguage(v string) error {
+	canonical, ok := agent.NormalizeOutputLanguage(v)
+	if !ok {
+		return fmt.Errorf("agent_output_language must be off, en or zh-CN")
+	}
+	if err := m.pg.SetSetting(settingAgentOutputLanguage, canonical); err != nil {
+		return err
+	}
+	agent.SetOutputLanguage(canonical)
+	return nil
 }
 
 // SetWorkers persists the concurrent work-agent count. Values <=0 are rejected.
@@ -488,6 +523,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
 	egress.SetProfile(startupNoiseProfile(pg))
+	agent.SetOutputLanguage(startupAgentOutputLanguage(pg))
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)
 	}

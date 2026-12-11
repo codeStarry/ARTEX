@@ -4163,6 +4163,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_assets_max_shown":  limits.AssetsShown,
 		// Effective target noise profile (off by default): the stored setting, else ARTEX_NOISE_PROFILE.
 		"noise_profile": egress.CurrentProfile().Name,
+		// Global agent output language (off by default): appended to every agent's
+		// system prompt at render time, so a change applies to the next run.
+		"agent_output_language": agent.OutputLanguage(),
 	}
 }
 
@@ -4250,13 +4253,29 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyAssetsMaxShown  *int `json:"notify_assets_max_shown"`
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
+		// Global agent output language: off|en|zh-CN (case-insensitive aliases
+		// accepted); null = unchanged. Applies to the next prompt render of every
+		// agent, no rebuild or restart.
+		AgentOutputLanguage *string `json:"agent_output_language"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	// Validated before any other field is written, so a bad value changes nothing.
+	if req.AgentOutputLanguage != nil {
+		if _, ok := agent.NormalizeOutputLanguage(*req.AgentOutputLanguage); !ok {
+			writeErr(w, 400, "agent_output_language must be off, en or zh-CN")
+			return
+		}
+	}
 	var noise egress.Profile
+	if req.AgentOutputLanguage != nil {
+		if err := s.m.SetAgentOutputLanguage(*req.AgentOutputLanguage); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if req.NoiseProfile != nil {
 		var ok bool
 		if noise, ok = egress.ProfileByName(*req.NoiseProfile); !ok {
