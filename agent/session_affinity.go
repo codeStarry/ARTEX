@@ -256,10 +256,10 @@ func affinityBaseURL(format llm.Format, base string) string {
 // CachePolicy resolves the same endpoint and options as provider construction.
 func (c Config) CachePolicy() (llmpolicy.Policy, error) {
 	format, base := c.Format, c.BaseURL
-	if format == FormatOllama {
+	if defaultBase, _, local := localGatewayDefaults(c.Format); local {
 		format = llm.FormatOpenAI
 		if strings.TrimSpace(base) == "" {
-			base = DefaultOllamaBaseURL
+			base = defaultBase
 		}
 	}
 	if format == FormatBedrockGateway {

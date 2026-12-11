@@ -82,8 +82,10 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
     "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ),
   ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
+  magpie: t("Only selectable for the openai format. Magpie's field name is fixed as max_tokens."),
 };
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+const MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -100,11 +102,14 @@ function cooldownText(secs: number) {
 }
 
 // The "healthy or not" badge a profile shows on its card. A profile without a Key cannot send any request at all — say that before the breaker;
-// the exception is Ollama, a keyless local server that IS callable without a key. The other states come from the pool's breaker
+// the exception is the keyless local servers (Ollama, Magpie), which ARE callable without a key. The other states come from the pool's breaker
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
+function isKeylessFormat(format: LLMProfile["format"]): boolean {
+  return format === "ollama" || format === "magpie";
+}
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  if (!p.api_key_hint && !isKeylessFormat(p.format)) {
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -252,7 +257,7 @@ function PoolSheet({
                 {inChain.length < 2 && (
                   <p className="text-muted-foreground text-xs">
                     {t(
-                      "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 usable profiles (API Key set, or Ollama) with pool participation are required.",
+                      "Only {count} usable profile(s) right now, so the pool has no effect — at least 2 usable profiles (API Key set, or a keyless local server) with pool participation are required.",
                       { count: inChain.length },
                     )}
                   </p>
@@ -348,6 +353,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
       profile?.format === "openai" ||
       profile?.format === "openai-responses" ||
       profile?.format === "ollama" ||
+      profile?.format === "magpie" ||
       profile?.format === "bedrock-gateway"
         ? profile.format
         : "anthropic",
@@ -590,6 +596,10 @@ function ProfileSheet({
     keyPlaceholder = t("optional — a local Ollama server runs keyless");
     keyLabel = t("API Key (optional for Ollama)");
     basePlaceholder = OLLAMA_DEFAULT_BASE_URL;
+  } else if (format === "magpie") {
+    keyPlaceholder = t("optional — a local Magpie gateway runs keyless");
+    keyLabel = t("API Key (optional for Magpie)");
+    basePlaceholder = MAGPIE_DEFAULT_BASE_URL;
   } else if (format === "bedrock-gateway") {
     keyLabel = "Bearer token";
     basePlaceholder = "https://gateway.example.com/bedrock";
@@ -656,6 +666,7 @@ function ProfileSheet({
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
+                  <SelectItem value="magpie">{t("Magpie (local gateway, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
                 </SelectContent>
               </Select>
@@ -668,7 +679,9 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                placeholder={
+                  format === "ollama" ? "llama3.2" : format === "magpie" ? "auto/<model>" : "claude-opus-4-8"
+                }
                 value={model}
                 onChange={(e) => setField({ model: e.target.value })}
               />

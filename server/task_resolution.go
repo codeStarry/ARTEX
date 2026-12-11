@@ -29,8 +29,9 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 		Model:     p.Model,
 		Source:    source,
 	}
-	// Ollama profiles are keyless by design; the other formats need a key.
-	if p.APIKey == "" && p.Format != "ollama" {
+	// The keyless local formats (Ollama, Magpie) are usable by design; the other
+	// formats need a key.
+	if p.APIKey == "" && p.Format != "ollama" && p.Format != "magpie" {
 		result.Reason = "LLM profile has no API Key set"
 		return result
 	}

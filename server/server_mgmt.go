@@ -2178,7 +2178,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.SessionHeaderKey, p.Options = key, opts
-	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" {
+	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" && p.Format != "magpie" {
 		writeErr(w, 400, "prompt_cache_key requires Chat Completions or Responses")
 		return
 	}
@@ -2710,16 +2710,20 @@ func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*
 	return u, nil
 }
 
-// allowDefaultOllama lets the guard dial the exact host:port of the built-in
-// Ollama default. That URL is code-owned, not caller input: caller-supplied
-// URLs are not relaxed.
-func (g *modelURLGuard) allowDefaultOllama() {
-	if du, err := url.Parse(agent.DefaultOllamaBaseURL); err == nil {
-		if addr, err := netip.ParseAddr(du.Hostname()); err == nil {
-			if port, ok := urlEffectivePort(du); ok {
-				g.allowDialAddr(addr, port)
-			}
-		}
+// allowDefaultLocalGateway lets the guard dial the exact host:port of a
+// built-in local-server default (Ollama or Magpie). Those URLs are code-owned,
+// not caller input: caller-supplied URLs are not relaxed.
+func (g *modelURLGuard) allowDefaultLocalGateway(raw string) {
+	du, err := url.Parse(raw)
+	if err != nil {
+		return
+	}
+	addr, err := netip.ParseAddr(du.Hostname())
+	if err != nil {
+		return
+	}
+	if port, ok := urlEffectivePort(du); ok {
+		g.allowDialAddr(addr, port)
 	}
 }
 
@@ -2777,16 +2781,27 @@ func (s *Server) modelTransport(guard *modelURLGuard, proxyURL *url.URL) *http.T
 	return transport
 }
 
-// isDefaultOllama reports whether cfg is an Ollama config on the built-in
-// default URL, which an empty base URL becomes. That URL is code-owned.
-func isDefaultOllama(cfg agent.Config) bool {
+// defaultLocalGatewayURL reports whether cfg is a keyless local-server config
+// (Ollama or Magpie) on its built-in default URL, which an empty base URL
+// becomes, and returns that code-owned URL.
+func defaultLocalGatewayURL(cfg agent.Config) (string, bool) {
 	base := strings.TrimSpace(cfg.BaseURL)
-	return cfg.Format == agent.FormatOllama && (base == "" || base == agent.DefaultOllamaBaseURL)
+	switch cfg.Format {
+	case agent.FormatOllama:
+		if base == "" || base == agent.DefaultOllamaBaseURL {
+			return agent.DefaultOllamaBaseURL, true
+		}
+	case agent.FormatMagpie:
+		if base == "" || base == agent.DefaultMagpieBaseURL {
+			return agent.DefaultMagpieBaseURL, true
+		}
+	}
+	return "", false
 }
 
 // checkModelRoute applies the connection test's checks to the endpoint and
 // proxy of a model config that is about to be saved: both must pass the model
-// URL guard, except the built-in Ollama default.
+// URL guard, except the built-in local-server defaults.
 func (s *Server) checkModelRoute(ctx context.Context, cfg agent.Config) error {
 	guard := newModelURLGuard(s)
 	if p := strings.TrimSpace(cfg.Proxy); p != "" {
@@ -2794,7 +2809,7 @@ func (s *Server) checkModelRoute(ctx context.Context, cfg agent.Config) error {
 			return err
 		}
 	}
-	if isDefaultOllama(cfg) || strings.TrimSpace(cfg.BaseURL) == "" {
+	if _, local := defaultLocalGatewayURL(cfg); local || strings.TrimSpace(cfg.BaseURL) == "" {
 		return nil
 	}
 	_, err := guard.validateURL(ctx, cfg.BaseURL, "endpoint")
@@ -2811,8 +2826,8 @@ func (s *Server) checkModelRoute(ctx context.Context, cfg agent.Config) error {
 func (s *Server) guardModelConfig(cfg agent.Config) agent.Config {
 	guard := newModelURLGuard(s)
 	checkURL := true
-	if isDefaultOllama(cfg) {
-		guard.allowDefaultOllama()
+	if base, local := defaultLocalGatewayURL(cfg); local {
+		guard.allowDefaultLocalGateway(base)
 		checkURL = false
 	}
 	proxy := strings.TrimSpace(cfg.Proxy)
@@ -2868,12 +2883,13 @@ func (p sameOriginModelRedirects) CheckRedirect(req *http.Request, via []*http.R
 
 // pgListModels fetches available models from the provider's API endpoint.
 // Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models) and
-// Ollama (keyless OpenAI-compatible GET /v1/models on the local server); for
-// Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
-// the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
+// the keyless local servers (Ollama and Magpie: OpenAI-compatible GET /v1/models
+// on the local machine); for Anthropic-compatible third parties (e.g. DeepSeek)
+// whose model list lives only on the OpenAI path, it falls back to the OpenAI
+// endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic" | "ollama"
+		Provider  string `json:"provider"` // "openai" | "anthropic" | "ollama" | "magpie"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -2911,8 +2927,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
-	// Ollama serves its model list keyless on the local server: no key gate.
-	if apiKey == "" && provider != "ollama" {
+	// The local servers (Ollama, Magpie) serve their model list keyless: no key gate.
+	keylessLocal := provider == "ollama" || provider == "magpie"
+	if apiKey == "" && !keylessLocal {
 		msg := "no API Key provided"
 		if withheld {
 			msg = "no API Key provided: the saved key is only sent over the endpoint and proxy it was saved for; enter the key to list models from a different base URL, provider, or proxy"
@@ -2923,7 +2940,17 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	rawBaseURL := strings.TrimSpace(req.BaseURL)
 	baseURL := strings.TrimRight(rawBaseURL, "/")
-	defaultOllama := provider == "ollama" && rawBaseURL == ""
+	// An empty base URL means the code-owned default of that local server.
+	defaultLocalBase := ""
+	if rawBaseURL == "" {
+		switch provider {
+		case "ollama":
+			defaultLocalBase = agent.DefaultOllamaBaseURL
+		case "magpie":
+			defaultLocalBase = agent.DefaultMagpieBaseURL
+		}
+	}
+	defaultLocal := defaultLocalBase != ""
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2955,12 +2982,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
-	case "ollama":
+	case "ollama", "magpie":
 		// OpenAI-compatible list at {base}/v1/models. Tolerate base URLs with or
 		// without the /v1 suffix (and a full endpoint URL). No auth needed; when a
-		// key was provided anyway, send it as Bearer (Ollama ignores it).
+		// key was provided anyway, send it as Bearer (the local servers ignore it,
+		// a shared gateway may require it).
 		if baseURL == "" {
-			baseURL = agent.DefaultOllamaBaseURL
+			baseURL = defaultLocalBase
 		}
 		b := strings.TrimSuffix(baseURL, "/chat/completions")
 		if !strings.HasSuffix(b, "/v1") {
@@ -3000,10 +3028,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if defaultOllama {
-		// The built-in Ollama default is code-owned, not caller input: allow
+	if defaultLocal {
+		// The built-in local-server default is code-owned, not caller input: allow
 		// dialing its exact host:port without relaxing caller-supplied URLs.
-		guard.allowDefaultOllama()
+		guard.allowDefaultLocalGateway(defaultLocalBase)
 	} else {
 		for _, c := range candidates {
 			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
@@ -3027,7 +3055,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var lastErr string
 	emptyOK := false
 	for i, c := range candidates {
-		if i > 0 && !defaultOllama {
+		if i > 0 && !defaultLocal {
 			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
 				return

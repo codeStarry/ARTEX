@@ -18,9 +18,10 @@ export function profileAffinityModes(
   };
 }
 
-// LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
-// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-export type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway";
+// LLM profile formats. The default in the create form is "anthropic"; "ollama"
+// (http://127.0.0.1:11434/v1) and "magpie" (http://127.0.0.1:3425/v1) are the
+// keyless local-server formats.
+export type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "magpie" | "bedrock-gateway";
 
 export type ProfileForm = {
   name: string;

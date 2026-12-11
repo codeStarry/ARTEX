@@ -97,6 +97,7 @@ func TestLLMModelsRefusesLoopbackBeforeRequest(t *testing.T) {
 		{"openai", "openai", "sk-test"},
 		{"anthropic", "anthropic", "sk-test"},
 		{"ollama_keyless", "ollama", ""},
+		{"magpie_keyless", "magpie", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{

@@ -156,6 +156,11 @@ func TestLLMRuntimeKeepsAllowedLocalServers(t *testing.T) {
 	t.Run("ollama", func(t *testing.T) {
 		check(t, map[string]any{"name": name + "-ollama", "format": "ollama", "model": "probe-model", "base_url": fake.URL, "streaming": false}, 1)
 	})
+	t.Run("magpie", func(t *testing.T) {
+		// The local Magpie gateway is keyless like Ollama and is reached through
+		// the same allow-list rule when it does not sit on its code-owned default.
+		check(t, map[string]any{"name": name + "-magpie", "format": "magpie", "model": "probe-model", "base_url": fake.URL + "/v1", "streaming": false}, 1)
+	})
 	t.Run("ollama default", func(t *testing.T) {
 		u := strings.TrimPrefix(strings.TrimSuffix(agent.DefaultOllamaBaseURL, "/v1"), "http://")
 		ln, err := net.Listen("tcp", u)

@@ -3,10 +3,10 @@
 // §4.3 (planner) and §4.4 (work agent).
 //
 // Provider configuration is read from the environment so the system runs with
-// any Anthropic-, OpenAI- or Ollama-format endpoint (the last being keyless).
-// If no usable configuration is found — a key for the cloud formats, a base
-// URL for keyless Ollama — FromEnv returns ok=false and the exploration engine
-// stays idle (an LLM is required).
+// any Anthropic-, OpenAI-, Ollama- or Magpie-format endpoint (the last two
+// being keyless local servers). If no usable configuration is found — a key for
+// the cloud formats, a base URL for keyless Ollama — FromEnv returns ok=false
+// and the exploration engine stays idle (an LLM is required).
 package agent
 
 import (
@@ -155,6 +155,15 @@ const (
 // forcing our base-URL/key defaults so an empty key never falls back to
 // OpenAI's public endpoint).
 const FormatOllama llm.Format = "ollama"
+
+// FormatMagpie marks a LOCAL Magpie gateway profile. Magpie is a local model
+// router that exposes an OpenAI-compatible Chat Completions endpoint
+// (/v1/chat/completions, /v1/models); it serves without an API key on the
+// machine it is installed on. Like Ollama it speaks llm.FormatOpenAI on the
+// wire; the distinct sentinel matters everywhere a profile must be treated as
+// usable WITHOUT an API key and must default to a code-owned local URL.
+// See NeedsAPIKey and NewProvider.
+const FormatMagpie llm.Format = "magpie"
 const FormatBedrockGateway llm.Format = "bedrock-gateway"
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
@@ -162,22 +171,31 @@ const FormatBedrockGateway llm.Format = "bedrock-gateway"
 // empty BaseURL, the SDK would fall back to OpenAI's public endpoint.
 const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 
+// DefaultMagpieBaseURL is the base of the local Magpie gateway's
+// OpenAI-compatible endpoint. It is what Magpie writes into its gateway.json
+// for a default install; a remote or re-addressed Magpie is configured with an
+// explicit base URL in the profile.
+const DefaultMagpieBaseURL = "http://127.0.0.1:3425/v1"
+
 // ollamaPlaceholderKey is sent as the Bearer token when no key is configured.
 // Ollama ignores authorization, but a concrete value keeps the SDK from
 // falling back to OPENAI_API_KEY (which would silently ship a real cloud key
 // to the local server) and keeps the header stable.
 const ollamaPlaceholderKey = "ollama"
 
-// normalizeOllamaBaseURL maps whatever the operator typed onto the /v1 root the
-// OpenAI-compatible provider expects: it strips a pasted "/chat/completions"
-// suffix, an empty value becomes the local default, and a missing "/v1" is
-// appended so the natural "http://host:11434" also works. Shared by the saved
-// profile path (ConfigFrom) and the environment path (FromEnv): both used to
-// differ, and only the profile path normalized.
-func normalizeOllamaBaseURL(raw string) string {
+// magpiePlaceholderKey is the same guard for the local Magpie gateway. A
+// shared Magpie that does issue keys carries a real one in the profile.
+const magpiePlaceholderKey = "magpie"
+
+// normalizeLocalOpenAIBaseURL maps whatever the operator typed onto the /v1
+// root an OpenAI-compatible local server expects: it strips a pasted
+// "/chat/completions" suffix, an empty value becomes that server's default, and
+// a missing "/v1" is appended. Shared by the saved profile path (ConfigFrom)
+// and the environment path (FromEnv).
+func normalizeLocalOpenAIBaseURL(raw, def string) string {
 	b := strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(raw), "/chat/completions"), "/")
 	if b == "" {
-		return DefaultOllamaBaseURL
+		return def
 	}
 	if !strings.HasSuffix(b, "/v1") {
 		b += "/v1"
@@ -185,9 +203,37 @@ func normalizeOllamaBaseURL(raw string) string {
 	return b
 }
 
+// normalizeOllamaBaseURL normalizes an Ollama base URL onto /v1. Both used to
+// differ, and only the profile path normalized, hence the shared helper.
+func normalizeOllamaBaseURL(raw string) string {
+	return normalizeLocalOpenAIBaseURL(raw, DefaultOllamaBaseURL)
+}
+
+// normalizeMagpieBaseURL normalizes a Magpie base URL onto /v1.
+func normalizeMagpieBaseURL(raw string) string {
+	return normalizeLocalOpenAIBaseURL(raw, DefaultMagpieBaseURL)
+}
+
+// localGatewayDefaults returns the code-owned base URL and the keyless
+// placeholder token for a local-server format, and false for every other
+// format. Keeping the pair in one place keeps NewProvider and CachePolicy from
+// disagreeing about which local gateway a format is.
+func localGatewayDefaults(format llm.Format) (baseURL, placeholderKey string, ok bool) {
+	switch format {
+	case FormatOllama:
+		return DefaultOllamaBaseURL, ollamaPlaceholderKey, true
+	case FormatMagpie:
+		return DefaultMagpieBaseURL, magpiePlaceholderKey, true
+	}
+	return "", "", false
+}
+
 // NeedsAPIKey reports whether this provider format requires an API key to be
-// usable. Ollama (local server) is keyless; every cloud format needs one.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+// usable. The local servers (Ollama, Magpie) are keyless; every cloud format
+// needs one.
+func (c Config) NeedsAPIKey() bool {
+	return c.Format != FormatOllama && c.Format != FormatMagpie
+}
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
@@ -239,11 +285,12 @@ const defaultOpenAIResponsesModel = "gpt-6.2-sol"
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
-//	ARTEX_LLM_MODEL    = model id        (default: per provider)
-//	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama|magpie (default: inferred from keys)
+//	ARTEX_LLM_MODEL    = model id        (required for magpie; default: per other provider)
+//	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1, magpie to localhost:3425/v1)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama/magpie)
+//	ARTEX_LLM_API_KEY                        = Magpie gateway key (optional; a local gateway is keyless)
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
 	// fall through to anthropic, sending ANTHROPIC_API_KEY to the Ollama base URL.
@@ -293,6 +340,19 @@ func FromEnv() (Config, bool) {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "magpie":
+		c.Format = FormatMagpie
+		// The same rule as Ollama: only the explicit ARTEX_LLM_API_KEY reaches a
+		// Magpie gateway, never a cloud provider key. The local gateway ignores it;
+		// a shared one that issues keys gets its own.
+		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
+		c.BaseURL = normalizeMagpieBaseURL(c.BaseURL)
+		// Magpie routes by the model id the caller names and has no universal
+		// default, so an unset ARTEX_LLM_MODEL fails closed (like the Bedrock
+		// gateway) instead of sending a model the gateway does not know.
+		if c.Model == "" {
+			return Config{}, false
+		}
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
@@ -307,7 +367,8 @@ func FromEnv() (Config, bool) {
 			c.Model = "claude-opus-4-8"
 		}
 	}
-	// Ollama runs without a key: only the cloud formats gate on one.
+	// The local servers (Ollama, Magpie) run without a key: only the cloud
+	// formats gate on one.
 	if c.APIKey == "" && c.NeedsAPIKey() {
 		return Config{}, false
 	}
@@ -351,6 +412,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "magpie":
+		c.Format = FormatMagpie
+		// The local Magpie gateway exposes the same OpenAI-compatible /v1 shape.
+		// An empty base URL becomes the code-owned local default; no default model
+		// is invented (the profile carries the model id from Magpie's catalog).
+		c.BaseURL = normalizeMagpieBaseURL(c.BaseURL)
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
@@ -377,7 +444,7 @@ func isFalsy(s string) bool {
 }
 
 // Provider returns the short provider name
-// ("anthropic"/"openai"/"openai-responses"/"ollama").
+// ("anthropic"/"openai"/"openai-responses"/"ollama"/"magpie").
 func (c Config) Provider() string {
 	switch c.Format {
 	case llm.FormatOpenAI:
@@ -386,6 +453,8 @@ func (c Config) Provider() string {
 		return "openai-responses"
 	case FormatOllama:
 		return "ollama"
+	case FormatMagpie:
+		return "magpie"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
 	}
@@ -439,18 +508,18 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	wireFormat := c.Format
 	baseURL := c.BaseURL
 	apiKey := c.APIKey
-	// Ollama speaks OpenAI's Chat Completions on the wire. Bundle the keyless
-	// defaults here so an Ollama config can never leak toward the SDK's env-
-	// driven fallbacks: BaseURL to OpenAI's public endpoint, APIKey to
-	// OPENAI_API_KEY. A local Ollama ignores the placeholder token; a gateway
-	// that requires one carries a real key in the profile.
-	if wireFormat == FormatOllama {
+	// The local servers (Ollama, Magpie) speak OpenAI's Chat Completions on the
+	// wire. Bundle their keyless defaults here so such a config can never leak
+	// toward the SDK's env-driven fallbacks: BaseURL to OpenAI's public endpoint,
+	// APIKey to OPENAI_API_KEY. A local server ignores the placeholder token; a
+	// gateway that requires one carries a real key in the profile.
+	if defaultBase, placeholderKey, local := localGatewayDefaults(c.Format); local {
 		wireFormat = llm.FormatOpenAI
 		if strings.TrimSpace(baseURL) == "" {
-			baseURL = DefaultOllamaBaseURL
+			baseURL = defaultBase
 		}
 		if strings.TrimSpace(apiKey) == "" {
-			apiKey = ollamaPlaceholderKey
+			apiKey = placeholderKey
 		}
 	}
 	if wireFormat == FormatBedrockGateway {

@@ -483,7 +483,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.CustomHeaders = p.CustomHeaders
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
-	// Ollama profiles run keyless (local server); the other formats need a key.
+	// Keyless local profiles (Ollama, Magpie) need no key; the other formats do.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -495,8 +495,9 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 
 // prepareLegacyLLMProfile merges settings omitted by the legacy API without persisting them.
 func (s *Server) prepareLegacyLLMProfile(cfg agent.Config) (*db.LLMProfile, error) {
-	// cfg.Provider() already returns one of the three valid format strings
-	// (anthropic / openai / openai-responses), matching the DB CHECK constraint.
+	// cfg.Provider() already returns one of the valid format strings
+	// (anthropic / openai / openai-responses / ollama / magpie / bedrock-gateway),
+	// matching the DB CHECK constraint.
 	format := cfg.Provider()
 	var id int64
 	// This legacy endpoint's request body carries no failover/streaming/output-cap params, so the values already stored in the DB are passed back untouched —
@@ -1636,7 +1637,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.cfgMu.Unlock()
-	// Keyless formats (Ollama) need no key; the others keep/require one.
+	// Keyless local formats (Ollama, Magpie) need no key; the others keep/require one.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		writeErr(w, 400, "api_key required")
 		return
@@ -1805,7 +1806,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Keyless formats (Ollama) skip the key resolution entirely.
+	// Keyless local formats (Ollama, Magpie) skip the key resolution entirely.
 	if cfg.NeedsAPIKey() {
 		// API key resolution precedence: form input > the named profile's stored key > the global config's key.
 		// A stored profile's key is never sent back to the browser, so the form is empty when testing a stored profile and the key comes from the DB.
@@ -1860,8 +1861,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if cfg.Format == agent.FormatOllama && strings.TrimSpace(req.BaseURL) == "" {
-		guard.allowDefaultOllama()
+	if base, local := defaultLocalGatewayURL(cfg); local {
+		guard.allowDefaultLocalGateway(base)
 	} else if strings.TrimSpace(cfg.BaseURL) != "" {
 		if _, err := guard.validateURL(r.Context(), cfg.BaseURL, "endpoint"); err != nil {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
