@@ -30,13 +30,15 @@ die() {
 	exit 1
 }
 
-# sudo -n keeps a password prompt from hanging a background start. If the
-# passwordless rule is missing, run the command once by hand and retry.
+# sudo -n keeps a password prompt from hanging a background start. The exit
+# status of the wrapped command is passed through untouched: `kill -0` on a
+# process that has just exited returns 1, which is an answer, not a sudo
+# failure. Callers that need a command to succeed check it themselves.
 as_root() {
 	if [[ $(id -u) -eq 0 ]]; then
 		"$@"
 	else
-		sudo -n -E "$@" || die "sudo failed (a password may be required; run 'sudo -v' once and retry)"
+		sudo -n -E "$@"
 	fi
 }
 
@@ -117,7 +119,7 @@ start() {
 	[[ -n $pid ]] || {
 		wait "$started" || true
 		tail -n 20 "$LOG" >&2
-		die "the panel did not start (see $LOG)"
+		die "the panel did not start (see $LOG); if sudo asked for a password, run 'sudo -v' once"
 	}
 	wait_ready "$pid"
 	echo "[artex-dev] running (pid $pid): http://127.0.0.1:8787  log: $LOG"
