@@ -17,3 +17,9 @@ services:
   artex-runner:
     ports:
       - "127.0.0.1:8789:8789"
+    # Docker does not publish ports from a container whose only network is
+    # internal (`runner-net` is), so the runner joins the project network too.
+    # The panel in Docker still finds it as artex-runner:8789 on runner-net.
+    networks:
+      - runner-net
+      - default

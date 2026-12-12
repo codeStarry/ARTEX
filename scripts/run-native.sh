@@ -81,6 +81,11 @@ export ARTEX_PG_DBNAME=${ARTEX_PG_DBNAME:-${POSTGRES_DB:-artex}}
 # gateway is reached on 127.0.0.1 directly, so no host.docker.internal here.
 export ARTEX_RUNNER_URL=${ARTEX_RUNNER_URL:-http://127.0.0.1:8789}
 export ARTEX_RUNNER_TOKEN
+# Keys beside the checkout (the same ones the image bind-mounts at /app/keys).
+# Without this the panel treats the install directory as its key directory and
+# locks it to 0700 at startup, which then blocks the executor uid from reaching
+# the binary and data/ — the isolation self-test fails and the start stops.
+export ARTEX_JWT_KEY_DIR=${ARTEX_JWT_KEY_DIR:-$ROOT/keys}
 
 args=(-data "$ROOT/data" -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788)
 args+=("${passthrough[@]}")
