@@ -44,6 +44,10 @@ panel_pid() {
 	pgrep -f "^$BIN -data " | head -1 || true
 }
 
+# The panel runs as root, so an unprivileged `kill -0` answers EPERM and would
+# read as "already gone". Every liveness check goes through sudo.
+alive() { as_root kill -0 "$1" 2>/dev/null; }
+
 is_up() { curl -fsS -m 2 "$HEALTH" >/dev/null 2>&1; }
 
 ensure_infra() {
@@ -57,7 +61,7 @@ wait_ready() {
 		if is_up; then
 			return 0
 		fi
-		if ! kill -0 "$pid" 2>/dev/null; then
+		if ! alive "$pid"; then
 			tail -n 20 "$LOG" >&2
 			die "the panel exited during startup (see $LOG)"
 		fi
@@ -128,7 +132,7 @@ stop() {
 	fi
 	as_root kill -TERM "$pid" 2>/dev/null || true
 	for _ in $(seq 1 30); do
-		kill -0 "$pid" 2>/dev/null || {
+		alive "$pid" || {
 			echo "[artex-dev] stopped (pid $pid)"
 			return 0
 		}
