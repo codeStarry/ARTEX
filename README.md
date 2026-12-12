@@ -1102,6 +1102,29 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 - Security scan: install `govulncheck` and run `./scripts/verify.sh --security` (CI runs this on every push and pull request)
 - Mock preview (no backend): `cd web && NEXT_PUBLIC_MOCK=1 npm run dev`
 
+### Fast edit loop: native panel, Docker runner
+
+Rebuilding the panel image for every code change is slow. PostgreSQL and the sandbox runner rarely
+change, so keep them in Docker and run the panel as a local binary:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres artex-runner
+docker compose stop artex          # one panel per database
+./scripts/run-native.sh           # build and start the panel on :8787
+```
+
+- The overlay (`docker-compose.dev.yml`) publishes PostgreSQL (`127.0.0.1:5432`) and the runner
+  (`127.0.0.1:8789`) on loopback only, with the runner still requiring `ARTEX_RUNNER_TOKEN`. It is a
+  development file, never part of a deployment.
+- `scripts/run-native.sh` reads `.env`, builds with `ARTEX_OUTPUT=./artex` and
+  `ARTEX_SKIP_NPM_CI=1`, and re-executes under `sudo -E`: root keeps the executor uid drop (agents
+  run as uid 10001) and lets the runner own the task directories, exactly as the image does.
+- Go-only changes: `go build -tags embedui -o artex ./cmd/artex`, then restart the panel
+  (`./scripts/run-native.sh --no-build`). UI changes: `cd web && npm run dev` for hot reload instead
+  of rebuilding the embedded UI.
+- A native panel reaches a local Magpie or Ollama gateway on `127.0.0.1` directly, so no
+  `ARTEX_LLM_PRIVATE_ENDPOINTS` entry is needed for it.
+
 ---
 
 ## Architecture

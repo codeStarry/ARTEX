@@ -1,0 +1,19 @@
+# Local development overlay: run the panel natively while PostgreSQL and the
+# sandbox runner stay in Docker, so a code change needs a `go build` (seconds)
+# instead of an image rebuild (minutes). It is NOT used by the deployment
+# compose files and must never replace them.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres artex-runner
+#   docker compose stop artex          # one panel per database: stop the container
+#   ./scripts/run-native.sh           # build (if needed) and start the panel on :8787
+#
+# The two ports are published on loopback only; the runner still requires
+# ARTEX_RUNNER_TOKEN, and PostgreSQL keeps its own credentials.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  artex-runner:
+    ports:
+      - "127.0.0.1:8789:8789"
