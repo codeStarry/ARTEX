@@ -125,19 +125,19 @@ func TestLLMModelsRefusesLoopbackBeforeRequest(t *testing.T) {
 func TestLLMModelsDefaultOllamaAllowedWithoutSeam(t *testing.T) {
 	t.Setenv(LLMPrivateEndpointsEnv, "")
 
-	// 1. Caller-supplied DefaultOllamaBaseURL ("http://127.0.0.1:11434/v1") must
-	// still be refused with no test seams and no allow-list entry.
+	// 1. The code-owned default typed out by hand is the same route an empty base
+	// URL resolves to, and the profile form shows it in the field, so it is
+	// allowed at validation and at dial time — but only that exact address, and
+	// only for the built-in default (an arbitrary loopback URL stays refused;
+	// see TestLLMModelsRefusesLoopbackBeforeRequest).
 	bare := &Server{}
 	supplied := postJSON(t, bare.pgListModels, "/api/llm/models", map[string]any{
 		"provider": "ollama",
 		"base_url": agent.DefaultOllamaBaseURL,
 		"api_key":  "",
 	})
-	if supplied["ok"] != false {
-		t.Fatalf("caller-supplied %s must be refused, got %v", agent.DefaultOllamaBaseURL, supplied)
-	}
-	if errMsg, _ := supplied["error"].(string); !strings.Contains(errMsg, "not allowed") || strings.Contains(errMsg, "127.0.0.1") {
-		t.Fatalf("unexpected refusal for caller-supplied ollama URL: %q", errMsg)
+	if errMsg, _ := supplied["error"].(string); strings.Contains(errMsg, "not allowed") {
+		t.Fatalf("the code-owned ollama default was refused: %q", errMsg)
 	}
 
 	// 2. Empty base_url with provider="ollama" uses the code-owned default and

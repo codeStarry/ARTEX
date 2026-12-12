@@ -56,19 +56,25 @@ func TestLLMModelsDefaultMagpieKeyless(t *testing.T) {
 		map[string]string{"127.0.0.1:3425": fake.Listener.Addr().String()},
 		(&net.Dialer{Control: newModelURLGuard(s).blockDial}).DialContext,
 	)
-	resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
-		"provider": "magpie",
-		"base_url": "",
-		"api_key":  "",
-	})
-	if resp["ok"] != true {
-		t.Fatalf("expected ok=true for the default Magpie gateway, got %v", resp)
-	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("default Magpie endpoint hit %d times, want 1", got)
-	}
-	models, _ := resp["models"].([]any)
-	if len(models) != 2 || models[0] != "auto/deepseek-v4.1-flash" {
-		t.Fatalf("unexpected models: %v", models)
+	// An empty base URL and the same URL typed out by hand (with or without the
+	// /v1 suffix) are the code-owned default and must all reach it; the profile
+	// form shows the default in the field, so typing it must not fail.
+	for _, base := range []string{"", agent.DefaultMagpieBaseURL, "http://127.0.0.1:3425"} {
+		before := hits.Load()
+		resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+			"provider": "magpie",
+			"base_url": base,
+			"api_key":  "",
+		})
+		if resp["ok"] != true {
+			t.Fatalf("base_url %q: expected ok=true for the default Magpie gateway, got %v", base, resp)
+		}
+		if got := hits.Load() - before; got != 1 {
+			t.Fatalf("base_url %q: default Magpie endpoint hit %d times, want 1", base, got)
+		}
+		models, _ := resp["models"].([]any)
+		if len(models) != 2 || models[0] != "auto/deepseek-v4.1-flash" {
+			t.Fatalf("base_url %q: unexpected models: %v", base, models)
+		}
 	}
 }

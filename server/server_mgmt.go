@@ -2945,13 +2945,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	rawBaseURL := strings.TrimSpace(req.BaseURL)
 	baseURL := strings.TrimRight(rawBaseURL, "/")
-	// An empty base URL means the code-owned default of that local server.
+	// An empty base URL means the code-owned default of that local server, and so
+	// does the same URL typed out by hand: the registry row for a Magpie or Ollama
+	// profile shows the default in the field, and refusing it while accepting an
+	// empty value made the model list fail for a route the runtime allows.
 	defaultLocalBase := ""
-	if rawBaseURL == "" {
-		switch provider {
-		case "ollama":
+	switch provider {
+	case "ollama":
+		if rawBaseURL == "" || agent.ConfigFrom(provider, "", rawBaseURL, "", "").BaseURL == agent.DefaultOllamaBaseURL {
 			defaultLocalBase = agent.DefaultOllamaBaseURL
-		case "magpie":
+		}
+	case "magpie":
+		if rawBaseURL == "" || agent.ConfigFrom(provider, "", rawBaseURL, "", "").BaseURL == agent.DefaultMagpieBaseURL {
 			defaultLocalBase = agent.DefaultMagpieBaseURL
 		}
 	}
