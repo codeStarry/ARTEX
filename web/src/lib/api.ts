@@ -557,6 +557,9 @@ export const api = {
   // Manually edit goal text (and vulnclass): notify the planner it changed "from old to new", revive the task.
   updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) =>
     patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
+  // Operator waiver: settle an OPEN goal as abandoned with a recorded reason (server refuses other states).
+  waiveGoal: (id: string, goalId: string, reason: string) =>
+    patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { state: "abandoned", reason }),
   // Manually delete a goal (hard delete): notify the planner; deleting does not revive the task.
   deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
 
@@ -601,8 +604,10 @@ export const api = {
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 
   // ---- workspace file manager (workDir) ----
-  workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
-  workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
+  workspaceList: (path = "", signal?: AbortSignal) =>
+    http<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`, { signal }),
+  workspaceRead: (path: string, signal?: AbortSignal) =>
+    http<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`, { signal }),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
@@ -1000,6 +1005,9 @@ export const api = {
       rewritten?: string;
       respMin?: string;
       respMax?: string;
+      /** Inclusive RFC 3339 capture bounds. */
+      since?: string;
+      until?: string;
       sort?: string;
       order?: string;
       company?: number | null;
@@ -1016,6 +1024,8 @@ export const api = {
         (opts.rewritten && opts.rewritten !== "all" ? `&rewritten=${encodeURIComponent(opts.rewritten)}` : "") +
         (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
         (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
+        (opts.since ? `&since=${encodeURIComponent(opts.since)}` : "") +
+        (opts.until ? `&until=${encodeURIComponent(opts.until)}` : "") +
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : "") +
         (opts.company ? `&company=${opts.company}` : ""),
@@ -1044,6 +1054,9 @@ export const api = {
       apply_rules: Boolean(req.apply_rules),
     });
   },
+  // Runs the configured traffic retention sweep once and reports how many
+  // exchanges were deleted. 400 when retention is disabled (0 days).
+  trafficPrune: () => post<{ deleted: number }>(`/traffic/retention/run`, {}),
   // Imports a raw HAR 1.2 JSON document into the traffic store.
   trafficImportHAR: async (rawJSON: string): Promise<TrafficHARImportResult> => {
     if (MOCK) throw new Error(t("HAR import is not available in mock mode"));
@@ -1064,6 +1077,9 @@ export const api = {
       rewritten?: string;
       respMin?: string;
       respMax?: string;
+      /** Inclusive RFC 3339 capture bounds. */
+      since?: string;
+      until?: string;
     } = {},
   ): Promise<TrafficHARExportMeta> => {
     if (MOCK) throw new Error(t("HAR export is not available in mock mode"));
@@ -1077,6 +1093,8 @@ export const api = {
     if (opts.rewritten && opts.rewritten !== "all") qs.set("rewritten", opts.rewritten);
     if (opts.respMin) qs.set("resp_min", opts.respMin);
     if (opts.respMax) qs.set("resp_max", opts.respMax);
+    if (opts.since) qs.set("since", opts.since);
+    if (opts.until) qs.set("until", opts.until);
     const suffix = qs.toString();
     const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
     if (!r.ok) {
@@ -1122,6 +1140,13 @@ export const api = {
   dryRunTrafficHook: (body: TamperDryRunRequest) => post<TamperDryRunResult>(`/traffic/hooks/dry-run`, body),
 
   // ---- app settings (runtime toggles) ----
+  dnslogSettings: () =>
+    get<{ enabled: boolean; server: string; domain: string; token_set: boolean }>(`/settings/dnslog`),
+  setDNSLogSettings: (value: { enabled: boolean; server: string; domain: string; token?: string }) =>
+    put<{ enabled: boolean; server: string; domain: string; token_set: boolean }>(`/settings/dnslog`, value),
+  testDNSLog: () => post<{ ok: boolean }>(`/settings/dnslog/test`, {}),
+  ssrfVerification: () => get<{ url: string }>(`/settings/ssrf-verification`),
+  setSSRFVerification: (url: string) => put<{ url: string }>(`/settings/ssrf-verification`, { url }),
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),

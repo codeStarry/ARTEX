@@ -236,7 +236,9 @@ worker remains confined to the intent it claimed.
 ### Evidence, not chat logs
 
 - **Recording MITM proxy** (`:8788`) with a generated CA: every Bash/HTTP tool call is traced, and
-  request/response evidence can be bound to a finding.
+  request/response evidence can be bound to a finding. In sandbox mode a worker's proxied HTTP(S)
+  traffic is recorded too: the task's egress proxy checks each request against the task scope, then
+  hands it to the recording proxy ([docs/SANDBOX.md](docs/SANDBOX.md#traffic-capture-of-worker-commands)).
 - **Browser extension** (`extension/`) for authenticated targets: log in once (captcha, email OTP,
   2FA included), capture the session, and the requests/responses land in the same traffic store.
 
@@ -668,6 +670,8 @@ default. **System → Settings → Agent output language** appends one instructi
 system prompt (planner, worker, main agent, goals, chat and reports): *Off* keeps each prompt's own
 language, *Simplified Chinese* or *English* fixes it. Code, commands, URLs, CVE IDs and tool output
 are never translated. It applies from each agent's next run, with no restart.
+
+On a self-hosted model, see [docs/local-models.md](docs/local-models.md) for the four settings that decide whether a task can finish by proof.
 
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append

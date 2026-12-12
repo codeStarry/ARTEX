@@ -346,22 +346,71 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 }
 
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
-// scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
-// error if no such goal exists in this exploration.
+// scoped to kind='goal' AND state='open' so it can never mutate an intent/fact by
+// id and can never overwrite the sign-off fields of a waived goal (the payload is
+// replaced wholesale, so editing a settled goal would erase who waived it, when,
+// and why). Returns an error if no open goal with that id exists.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
 	payload := map[string]any{"text": text}
 	if vulnclass != "" {
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("goal does not exist")
+		return fmt.Errorf("open goal does not exist")
 	}
 	return nil
+}
+
+// WaiveGoal marks an open goal abandoned with an operator sign-off: the goal is
+// settled (HasOpenGoal counts 'abandoned' as settled, so the task can complete)
+// without destroying the goal record the way DeleteGoal does, and the sign-off
+// is stamped into the payload (reason, operator identity, time) so the completion
+// trail stays honest about HOW the goal closed (operator waiver, not verified
+// evidence) and WHO closed it. Scoped to kind='goal' AND state='open' so it can
+// never flip a met goal back or touch an intent/fact by id. Returns the goal text
+// that was actually waived (as stored at the moment of the update) and an error
+// when no open goal with that id exists.
+//
+// The sign-off is merged into the payload in the same UPDATE that flips the
+// state, rather than read-modify-write: a concurrent text edit that commits
+// between a read and a write would otherwise be silently overwritten with the
+// older payload.
+func (s *ExplorationStore) WaiveGoal(id int64, reason, actor string) (string, error) {
+	patch := map[string]any{
+		"waived_by_operator": true,
+		"waiver_reason":      reason,
+		"waived_at":          time.Now().UTC().Format(time.RFC3339),
+	}
+	if actor != "" {
+		patch["waived_by"] = actor
+	}
+	raw, err := json.Marshal(patch)
+	if err != nil {
+		return "", err
+	}
+	var waivedText string
+	err = s.db.QueryRow(`UPDATE exploration_nodes
+		SET payload = payload || $1::jsonb, state='abandoned', content_version=content_version+1
+		WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'
+		RETURNING COALESCE(payload->>'text', '')`, string(raw), id, s.expID).Scan(&waivedText)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("open goal does not exist")
+	}
+	return waivedText, err
+}
+
+// CountAbandonedGoals counts this exploration's operator-waived goals. The
+// completion message uses it so a task finished by waiver is not reported as if
+// every goal had been met.
+func (s *ExplorationStore) CountAbandonedGoals() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='abandoned'`, s.expID).Scan(&n)
+	return n, err
 }
 
 // DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
@@ -392,19 +441,22 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // the takeover are one atomic UPDATE on the database clock, and clearing
 // unclaim_token fences the previous claimer out. The engine also calls this
 // periodically, so a claim that was still live at startup is taken over once it
-// expires.
+// expires. A crashed server never ran its deferred cell cleanup, so release
+// unfinished cells of exactly the reclaimed intents in the same statement.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'
-  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	var n int64
+	err := s.db.QueryRow(`WITH reclaimed AS (
+    UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+    WHERE exploration_id=$1 AND kind='intent' AND state='running'
+      AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')
+    RETURNING id
+), released AS (
+    UPDATE coverage_frontier SET state='untested', updated_at=now()
+    WHERE task_id=(SELECT id FROM tasks WHERE exploration_id=$1)
+      AND state='running' AND intent_id IN (SELECT id FROM reclaimed)
+)
+SELECT count(*) FROM reclaimed`, s.expID, IntentClaimTTL.Seconds()).Scan(&n)
+	return n, err
 }
 
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
@@ -2446,6 +2498,42 @@ ORDER BY en.id DESC`, assetID, s.expID)
 			}
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// NodeIDsAnchoredToAssets returns the set of fact/finding node IDs in this
+// exploration anchored to any of assetIDs.
+func (s *ExplorationStore) NodeIDsAnchoredToAssets(assetIDs []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	if s == nil || s.db == nil || len(assetIDs) == 0 {
+		return out, nil
+	}
+	clean := make([]int64, 0, len(assetIDs))
+	for _, id := range assetIDs {
+		if id > 0 {
+			clean = append(clean, id)
+		}
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`
+SELECT DISTINCT ea.node_id
+FROM exploration_anchors ea
+JOIN exploration_nodes en ON en.id = ea.node_id
+WHERE ea.asset_id = ANY($1::bigint[]) AND en.exploration_id = $2 AND en.kind IN ('fact','finding')`,
+		clean, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
 	}
 	return out, rows.Err()
 }
