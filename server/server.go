@@ -4873,6 +4873,12 @@ func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 	delete(s.chatBusy, taskID)
 	delete(s.chatCancel, taskID)
 	s.chatMu.Unlock()
+	// s.m is nil on a bare Server that only carries the chat maps (the shape a
+	// unit test builds); the sandbox release needs a task, and only a managed
+	// server has one.
+	if s.m == nil {
+		return
+	}
 	if t, ok := s.m.Task(taskID); ok && isTerminalStatus(t.lifecycleSnapshot().Status) {
 		s.releaseFinishedTaskSandbox(taskID)
 	}
