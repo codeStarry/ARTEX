@@ -106,10 +106,10 @@ const DefaultTargetWaitBound = 300 * time.Second
 // WaitBound caps the wait for a human decision; 0 means never wait.
 // Interceptor is the one that owns the gate of this session, so that code
 // holding only a context (an HTTP redirect callback) can reach it.
-// Turbo reports the Turbo mode of the task and is read live, like Enabled; nil
-// means off. It is separate from Enabled: with Turbo on the gate still checks
-// every call, and only the wait for an operator is replaced by an automatic
-// acceptance (see turboAccept). A conversation scope has no Turbo mode.
+// Turbo reports the Turbo mode of the task or conversation and is read live,
+// like Enabled; nil means off. It is separate from Enabled: with Turbo on the
+// gate still checks every call, and only the wait for an operator is replaced
+// by an automatic acceptance (see turboAccept).
 type TargetScope struct {
 	TaskID         string
 	ConversationID int64
@@ -396,6 +396,10 @@ type Interceptor struct {
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
+	// workerExempt lists platform endpoints (such as configured ADB device
+	// endpoints) exempt only for worker commands (nil = none). Injected by the
+	// server layer. See SetWorkerCommandExemptions.
+	workerExempt func() []string
 	// targets is what the target gate reads and writes; resolve resolves the
 	// names it checks. firstUse holds the exemptions and pin versions whose first
 	// use this process has logged.
@@ -451,6 +455,7 @@ var defaultEnabledTools = []string{
 	// background command; both execute third-party or shell commands, so they
 	// belong in the default gate with the rest.
 	"ExecuteExtraTool", "Monitor",
+	"set_finding_status",
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
@@ -1095,11 +1100,12 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 	return Decision{}, false
 }
 
-// SetRulesForTest installs rules (in priority order) as the loaded rule set, with
-// the default intercept-enabled tools, on an interceptor that may have no
-// database. It is a test seam for the guard package, which cannot reach the
-// unexported cache; production code loads the rules from the database.
-func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
+// SetRulesForTest installs rules (in priority order) as the loaded rule set on
+// an interceptor that may have no database. With no enabledTools arguments it
+// uses the defaults; arguments model a saved explicit list. It is a test seam
+// for the guard package, which cannot reach the unexported cache; production
+// code loads rules and enabled tools from the database.
+func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule, enabledTools ...string) {
 	out := []compiledRule{}
 	for _, r := range rules {
 		if !r.Enabled {
@@ -1111,8 +1117,12 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 		}
 		out = append(out, cr)
 	}
-	tools := make(map[string]bool, len(defaultEnabledTools))
-	for _, n := range defaultEnabledTools {
+	names := defaultEnabledTools
+	if enabledTools != nil {
+		names = enabledTools
+	}
+	tools := make(map[string]bool, len(names))
+	for _, n := range names {
 		tools[n] = true
 	}
 	i.mu.Lock()
@@ -1421,8 +1431,11 @@ func (i *Interceptor) decide(pendingID int64, allowed, turbo bool, approver, rem
 // resolveApprovedName resolves the name of a target request the gate raised by
 // name only, now that a human approved it, and returns the addresses to pin.
 // It returns nil for any other request: those pin the addresses they display.
-// A name that does not resolve is refused like a request without addresses,
-// and the request stays open.
+// A name the resolver says does not exist has nothing to pin, so no approval
+// can ever complete it: the request is closed as denied by the system, with
+// the lookup error as the reason, instead of holding the waiting call (#1196).
+// Any other lookup failure, such as a timeout, is refused like a request
+// without addresses and the request stays open, so it can be approved again.
 func (i *Interceptor) resolveApprovedName(pendingID int64) (*db.TargetAddresses, error) {
 	detail, err := i.db.GetInterceptDetail(pendingID)
 	if err != nil || detail == nil || detail.Audit == nil || len(detail.Audit.Targets) != 1 {
@@ -1432,9 +1445,25 @@ func (i *Interceptor) resolveApprovedName(pendingID int64) (*db.TargetAddresses,
 	if t.Kind != TargetDomain || len(t.ResolvedIPs) != 0 {
 		return nil, nil
 	}
+	if detail.Status != "pending" {
+		return nil, ErrAlreadyDecided
+	}
 	res, err := i.resolve.lookup(context.Background(), t.Host, true)
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoSuchHost) {
 		return nil, fmt.Errorf("%w: %s did not resolve after the approval (%v)", db.ErrTargetPinEmpty, t.Host, err)
+	}
+	if err != nil {
+		reason := fmt.Sprintf("%s did not resolve on approval (%v), so nothing was pinned",
+			Target{Kind: t.Kind, Host: t.Host, Port: t.Port}, err)
+		settled, err := i.settleTargetRequest(pendingID, "denied", reason)
+		if err != nil {
+			return nil, err
+		}
+		if !settled {
+			// Another decision closed the row first: its reason stands, not ours.
+			return nil, ErrAlreadyDecided
+		}
+		return nil, fmt.Errorf("%w: %w: %s", ErrAlreadyDecided, db.ErrTargetPinEmpty, reason)
 	}
 	// The addresses meet the asset block rules before anything is pinned, as
 	// the gate matches every address it resolves. One blocked address refuses
@@ -1454,8 +1483,12 @@ func (i *Interceptor) resolveApprovedName(pendingID int64) (*db.TargetAddresses,
 	if rule, hit := blockRule(rules, ct); hit {
 		reason := fmt.Sprintf("%s resolved on approval to %s, and an asset rule blocks it, so nothing was pinned. %s",
 			ct.Target, strings.Join(res.ips, ", "), rule.Reason())
-		if _, err := i.settleTargetRequest(pendingID, "denied", reason); err != nil {
+		settled, err := i.settleTargetRequest(pendingID, "denied", reason)
+		if err != nil {
 			return nil, err
+		}
+		if !settled {
+			return nil, ErrAlreadyDecided
 		}
 		return nil, fmt.Errorf("%w: %w: %s", ErrAlreadyDecided, ErrTargetAddressBlocked, reason)
 	}

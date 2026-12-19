@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ChevronRightIcon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
@@ -15,9 +17,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -35,13 +39,17 @@ import {
   openAICompatiblePresetMissingBaseURL,
   openAICompatiblePresetSelected,
 } from "@/lib/openai-compatible";
-import { setVisibleInterval } from "@/lib/polling";
+import { POLL, refreshQueries } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { CachePolicyPreview } from "./_components/cache-policy-preview";
+import { ModelCatalog, ProfileWindowHint } from "./_components/model-catalog";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
+import { catalogNeedsBaseUrl, profileWindow, suggestedBaseUrlFor } from "./_state/model-catalog";
 import {
   createProfileSheetState,
   type ProfileForm,
@@ -142,27 +150,24 @@ function PoolSheet({
   open,
   onOpenChange,
   pool,
+  error,
   onReload,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   pool: LLMPoolStatus | null;
+  error: Error | null;
   onReload: () => Promise<void>;
 }) {
   const [busy, setBusy] = React.useState(false);
-
-  // The cooldown countdown is the remaining seconds computed by the backend — fetched on a timer only while the drawer is open and some profile is unhealthy, to keep it ticking.
-  React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const stopPolling = setVisibleInterval(() => void onReload(), 10_000);
-    return stopPolling;
-  }, [open, pool, onReload]);
+  const queryClient = useQueryClient();
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
     if (busy) return;
     setBusy(true);
     try {
       await api.setSettings(patch);
+      void refreshQueries(queryClient, { queryKey: queryKeys.settings() });
       await onReload();
       if (patch.llm_pool_enabled !== undefined) {
         toast.success(patch.llm_pool_enabled ? t("LLM pool enabled") : t("LLM pool disabled"));
@@ -209,6 +214,12 @@ function PoolSheet({
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6">
+          {!pool &&
+            (error ? (
+              <ReadErrorNotice error={error} onRetry={() => void onReload()} />
+            ) : (
+              <p className="text-muted-foreground text-sm">{t("Loading…")}</p>
+            ))}
           <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
             <div className="grid gap-0.5">
               <Label className="text-sm">{t("Enable pool")}</Label>
@@ -218,7 +229,7 @@ function PoolSheet({
             </div>
             <Switch
               checked={enabled}
-              disabled={busy}
+              disabled={busy || !pool}
               onCheckedChange={(v) => void toggle({ llm_pool_enabled: v })}
               aria-label={t("LLM pool toggle")}
             />
@@ -237,7 +248,7 @@ function PoolSheet({
                 </div>
                 <Switch
                   checked={pool?.bind_fallback ?? false}
-                  disabled={busy}
+                  disabled={busy || !pool}
                   onCheckedChange={(v) => void toggle({ llm_pool_bind_fallback: v })}
                   aria-label={t("Bound-config failure fallback toggle")}
                 />
@@ -322,7 +333,7 @@ function PoolSheet({
                     </div>
                   );
                 })}
-                {chain.length === 0 && (
+                {pool && chain.length === 0 && (
                   <div className="rounded-lg border border-dashed p-4 text-center text-muted-foreground text-sm">
                     {t("No profiles yet")}
                   </div>
@@ -366,6 +377,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     rps: String(profile?.rate_per_second ?? 0),
     rpm: String(profile?.rate_per_minute ?? 0),
     cw: String(profile?.context_window_k ?? 0),
+    contextMode: profile ? "manual" : "detect",
     prices: {
       input: String(profile?.price_input_per_m ?? 0),
       output: String(profile?.price_output_per_m ?? 0),
@@ -380,6 +392,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     maxTokens: String(profile?.max_tokens ?? 0),
     maxTokensField: fromStore(profile?.max_tokens_field),
     ...profileAffinityModes(profile),
+    extraBody: profile?.extra_body ?? "{}",
     sessionHeaderKey: profile?.session_header_key ?? "",
     userAgent: profile?.user_agent ?? "",
     customHeaders: "",
@@ -390,11 +403,13 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
 
 function ProfileSheet({
   profile,
+  ready,
   open,
   onOpenChange,
   onSaved,
 }: {
   profile: LLMProfile | null; // null = create
+  ready: boolean;
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onSaved: (id: string) => void;
@@ -416,7 +431,6 @@ function ProfileSheet({
     apiKey,
     rps,
     rpm,
-    cw,
     prices,
     thinkingType,
     effort,
@@ -425,6 +439,7 @@ function ProfileSheet({
     streaming,
     maxTokens,
     maxTokensField,
+    extraBody,
     sessionHeaderMode,
     sessionRecoveryMode,
     promptCacheKeyMode,
@@ -435,9 +450,26 @@ function ProfileSheet({
     retry,
   } = form;
   const { items: models, open: modelsOpen, query: modelQuery } = state.models;
-  const testing = state.requests.test.pending;
-  const saving = state.requests.save.pending;
-  const loadingModels = state.requests.models.pending;
+  const windowInfo = profileWindow(form);
+  const { cw } = windowInfo;
+  const needsBaseUrl = compatPreset || catalogNeedsBaseUrl(form);
+  const missingBaseUrl = openAICompatiblePresetMissingBaseURL(needsBaseUrl, baseUrl);
+
+  const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
+    dispatch({ type: "formFieldChanged", patch });
+
+  function extraBodyForRequest(): string | null {
+    if (format !== "openai-responses") return "{}";
+    const value = extraBody.trim() || "{}";
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("object required");
+    } catch {
+      toast.error(t("Extra arguments must be a JSON object"));
+      return null;
+    }
+    return value;
+  }
 
   // Editing reloads the saved profile; creating resumes the unfinished draft.
   React.useEffect(() => {
@@ -450,6 +482,19 @@ function ProfileSheet({
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
+  // An old endpoint's model list must never supply limits to a new route or a reopened sheet.
+  const route = React.useMemo(
+    () => ({
+      id: Symbol("profile route"),
+      open,
+      load: () => api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId),
+    }),
+    [open, profileId, format, baseUrl, apiKey, proxy],
+  );
+  const activeRoute = React.useRef(route.id);
+  React.useLayoutEffect(() => {
+    activeRoute.current = route.id;
+  }, [route]);
 
   // Case-insensitive substring filter, so a provider prefix ("deepseek/") or a
   // fragment ("flash") is enough to narrow a 400-entry list.
@@ -459,31 +504,40 @@ function ProfileSheet({
     return models.filter((m) => m.toLowerCase().includes(q));
   }, [models, modelQuery]);
 
-  async function loadModels() {
-    if (loadingModels) return;
-    dispatch({ type: "modelsLoadStarted" });
-    try {
-      const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
+  const modelsRequest = useMutation({
+    gcTime: 0,
+    mutationFn: (_: { revision: symbol; silent: boolean }) => route.load(),
+    onSuccess: (r, { revision, silent }) => {
+      if (revision !== activeRoute.current) return;
       if (r.ok && r.models && r.models.length > 0) {
-        dispatch({ type: "modelsLoaded", models: r.models });
-        toast.success(t("Loaded {count} models", { count: r.models.length }));
-      } else {
+        dispatch({ type: "modelsLoaded", models: r.models, limits: r.limits, silent });
+        if (!silent) toast.success(t("Loaded {count} models", { count: r.models.length }));
+      } else if (!silent) {
         toast.error(t("Failed to load models: {error}", { error: r.error ?? t("no models returned") }));
       }
-    } catch (e) {
-      toast.error(t("Error loading models: {error}", { error: (e as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "models" });
+    },
+    onError: (e, { revision, silent }) => {
+      if (!silent && revision === activeRoute.current)
+        toast.error(t("Error loading models: {error}", { error: e.message }));
+    },
+  });
+  const loadingModels = modelsRequest.isPending && modelsRequest.variables?.revision === route.id;
+
+  function loadModels(silent = false) {
+    if (!route.open || loadingModels || format === "bedrock-gateway") return;
+    if (missingBaseUrl) {
+      if (!silent) toast.error(t("A custom endpoint needs a base URL"));
+      return;
     }
+    if (!silent) dispatch({ type: "modelsLoadStarted" });
+    modelsRequest.mutate({ revision: route.id, silent });
   }
 
-  async function testConnection() {
-    if (testing) return;
-    dispatch({ type: "request/started", key: "test" });
-    try {
+  const testRequest = useMutation({
+    mutationFn: ({ requestExtraBody }: { requestExtraBody: string; revision: symbol }) =>
       // Test with the thinking parameters the profile would actually run, so a model that does not support the field fails here,
       // not when a task is already running. Pass the profile id: with the Key input left empty, the stored Key is used.
-      const r = await api.testLLM(
+      api.testLLM(
         format,
         model,
         baseUrl,
@@ -503,7 +557,12 @@ function ProfileSheet({
           session_recovery_mode: sessionRecoveryMode,
           prompt_cache_key_mode: promptCacheKeyMode,
         },
-      );
+        requestExtraBody,
+      ),
+    onSuccess: (r, { revision }) => {
+      if (revision !== activeRoute.current) return;
+      // Some providers support inference but not model discovery. Keep that lookup optional.
+      if (r.ok && !models.length) loadModels(true);
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
         toast.success(
@@ -525,77 +584,97 @@ function ProfileSheet({
           },
         );
       else toast.error(t("Connection failed: {error}", { error: r.error ?? t("unknown") }));
-    } catch (e) {
-      toast.error(t("Test error: {error}", { error: (e as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "test" });
-    }
-  }
+    },
+    onError: (e) => toast.error(t("Test error: {error}", { error: e.message })),
+  });
+  const testing = testRequest.isPending;
 
-  async function save() {
-    if (!name.trim() || !model.trim()) {
-      toast.error(t("Please fill in a name and a model"));
-      return;
-    }
-    if (openAICompatiblePresetMissingBaseURL(compatPreset, baseUrl)) {
+  function testConnection() {
+    if (testing) return;
+    if (missingBaseUrl) {
       toast.error(t("A custom endpoint needs a base URL"));
       return;
     }
-    if (saving) return;
-    dispatch({ type: "request/started", key: "save" });
-    try {
-      const { id } = await api.saveLLMProfile({
-        ...(profile ? { id: Number(profile.id) } : {}),
-        name: name.trim(),
-        format,
-        model: model.trim(),
-        base_url: baseUrl.trim(),
-        proxy: proxy.trim(),
-        api_key: apiKey,
-        rate_per_second: Number(rps) || 0,
-        rate_per_minute: Number(rpm) || 0,
-        context_window_k: Number(cw) || 0,
-        price_input_per_m: Math.max(0, Number(prices.input) || 0),
-        price_output_per_m: Math.max(0, Number(prices.output) || 0),
-        price_cache_read_per_m: Math.max(0, Number(prices.cacheRead) || 0),
-        price_cache_write_per_m: Math.max(0, Number(prices.cacheWrite) || 0),
-        thinking_type: toStore(thinkingType),
-        reasoning_effort: toStore(effort),
-        priority: Number(priority) || 0,
-        pool_exclude: poolExclude,
-        streaming,
-        max_tokens: Math.max(0, Number(maxTokens) || 0),
-        // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
-        // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
-        max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
-        session_header_key: sessionHeaderKey.trim(),
-        user_agent: userAgent.trim(),
-        custom_headers: format === "bedrock-gateway" ? customHeaders : "",
-        clear_custom_headers: clearCustomHeaders,
-        session_header_mode: sessionHeaderMode,
-        session_recovery_mode: sessionRecoveryMode,
-        prompt_cache_key_mode: promptCacheKeyMode,
-        retry,
-      });
-      if (isNew)
-        toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: name.trim() }));
+    const requestExtraBody = extraBodyForRequest();
+    if (requestExtraBody === null) return;
+    testRequest.mutate({ requestExtraBody, revision: route.id });
+  }
+
+  const saveRequest = useMutation({
+    mutationFn: api.saveLLMProfile,
+    gcTime: 0,
+    onSettled: () => {
+      saveRequest.reset();
+    },
+    onSuccess: ({ id }, saved) => {
+      if (saved.id === undefined)
+        toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: saved.name }));
       else
         toast.success(
           profile?.is_default ? t("Saved; the active profile takes effect immediately, no restart needed") : t("Saved"),
         );
-      if (isNew) draft.current = null;
+      if (saved.id === undefined) draft.current = null;
       onSaved(String(id));
       onOpenChange(false);
-    } catch (e) {
-      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
-    } finally {
-      dispatch({ type: "request/finished", key: "save" });
+    },
+    onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
+  });
+  const saving = saveRequest.isPending;
+  const resolvingWindow = form.contextMode !== "manual" && (testing || loadingModels);
+  const saveDisabled = saving || resolvingWindow || (!!profile && !ready);
+
+  function save() {
+    if (!name.trim() || !model.trim()) {
+      toast.error(t("Please fill in a name and a model"));
+      return;
     }
+    if (missingBaseUrl) {
+      toast.error(t("A custom endpoint needs a base URL"));
+      return;
+    }
+    if (saveDisabled) return;
+    const requestExtraBody = extraBodyForRequest();
+    if (requestExtraBody === null) return;
+    saveRequest.mutate({
+      ...(profile ? { id: Number(profile.id) } : {}),
+      name: name.trim(),
+      format,
+      model: model.trim(),
+      base_url: baseUrl.trim(),
+      proxy: proxy.trim(),
+      api_key: apiKey,
+      rate_per_second: Number(rps) || 0,
+      rate_per_minute: Number(rpm) || 0,
+      context_window_k: Number(cw) || 0,
+      price_input_per_m: Math.max(0, Number(prices.input) || 0),
+      price_output_per_m: Math.max(0, Number(prices.output) || 0),
+      price_cache_read_per_m: Math.max(0, Number(prices.cacheRead) || 0),
+      price_cache_write_per_m: Math.max(0, Number(prices.cacheWrite) || 0),
+      thinking_type: toStore(thinkingType),
+      reasoning_effort: toStore(effort),
+      priority: Number(priority) || 0,
+      pool_exclude: poolExclude,
+      streaming,
+      max_tokens: Math.max(0, Number(maxTokens) || 0),
+      // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
+      // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
+      max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+      extra_body: requestExtraBody,
+      session_header_key: sessionHeaderKey.trim(),
+      user_agent: userAgent.trim(),
+      custom_headers: format === "bedrock-gateway" ? customHeaders : "",
+      clear_custom_headers: clearCustomHeaders,
+      session_header_mode: sessionHeaderMode,
+      session_recovery_mode: sessionRecoveryMode,
+      prompt_cache_key_mode: promptCacheKeyMode,
+      retry,
+    });
   }
 
   let keyPlaceholder = "sk-…";
   let keyLabel = "API Key";
-  let basePlaceholder = "https://api.openai.com/v1";
+  let basePlaceholder = format === "anthropic" ? "https://<host>" : "https://api.openai.com/v1";
+  let baseLabel = needsBaseUrl ? t("Base URL (required)") : t("Base URL (optional)");
   if (format === "ollama") {
     keyPlaceholder = t("optional — a local Ollama server runs keyless");
     keyLabel = t("API Key (optional for Ollama)");
@@ -606,170 +685,38 @@ function ProfileSheet({
     basePlaceholder = MAGPIE_DEFAULT_BASE_URL;
   } else if (format === "bedrock-gateway") {
     keyLabel = "Bearer token";
+    baseLabel = "Gateway base URL (required)";
     basePlaceholder = "https://gateway.example.com/bedrock";
     if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   } else if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   }
-  if (compatPreset) {
-    // Shape only — no vendor host is prefilled, and an empty field still saves
-    // as an empty base URL.
-    basePlaceholder = OPENAI_COMPATIBLE_BASE_PLACEHOLDER;
-  }
+  if (needsBaseUrl && format !== "anthropic") basePlaceholder = OPENAI_COMPATIBLE_BASE_PLACEHOLDER;
 
-  return (
-    <Sheet
-      open={open}
-      onOpenChange={(next) => {
-        if (!next && isNew) draft.current = form;
-        onOpenChange(next);
-      }}
-    >
-      <SheetContent
-        side="right"
-        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
-      >
-        <SheetHeader className="px-4">
-          <SheetTitle className="flex items-center gap-2">
-            {isNew ? t("New model profile") : t("Edit: {name}", { name: profile?.name ?? "" })}
-            {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                {t("Active")}
-              </Badge>
-            )}
-          </SheetTitle>
-          <SheetDescription>
-            {isNew
-              ? t("New profiles are not activated automatically; use 'Set as active' on its card to enable it.")
-              : t("Click save after editing; saving the active profile takes effect immediately for all agents.")}
-          </SheetDescription>
-        </SheetHeader>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+  const advancedSettings = (
+    <Collapsible className="border-t pt-2">
+      <CollapsibleTrigger asChild>
+        <Button variant="ghost" className="group w-full justify-start gap-2">
+          <ChevronRightIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-90" />
+          {t("Advanced settings")}
+        </Button>
+      </CollapsibleTrigger>
+      {/* Keep the retry inputs' local text and the cache preview mounted when collapsed. */}
+      <CollapsibleContent forceMount className="data-[state=closed]:hidden">
+        <div className="flex flex-col gap-4 pt-4">
+          {format === "openai-responses" && (
             <div className="grid gap-2">
-              <Label htmlFor="p-name">{t("Name")}</Label>
-              <Input
-                id="p-name"
-                placeholder={t("e.g. OpenAI production")}
-                value={name}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
+              <Label htmlFor="p-extra-body">{t("Extra arguments (JSON)")}</Label>
+              <textarea
+                id="p-extra-body"
+                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
+                value={extraBody}
+                onChange={(e) => setField({ extraBody: e.target.value })}
+                spellCheck={false}
               />
+              <p className="text-muted-foreground text-xs">{t("Merged into each Responses API request.")}</p>
             </div>
-            <div className="grid gap-2">
-              <Label>{t("Format")}</Label>
-              <Select
-                value={compatPreset ? OPENAI_COMPATIBLE_PRESET : format}
-                onValueChange={(v) => {
-                  // The preset is not a wire format: it selects openai and is
-                  // remembered only for the placeholder and the hint below.
-                  const preset = v === OPENAI_COMPATIBLE_PRESET;
-                  dispatch({
-                    type: "formFieldChanged",
-                    patch: { compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) },
-                  });
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder={t("Select a format")} />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="anthropic">Anthropic</SelectItem>
-                  <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
-                  <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
-                  <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
-                  <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
-                  <SelectItem value="magpie">{t("Magpie (local gateway, no key needed)")}</SelectItem>
-                  <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-model">{t("Model")}</Label>
-            <div className="flex gap-2">
-              <Input
-                id="p-model"
-                className="font-mono"
-                placeholder={
-                  format === "ollama" ? "llama3.2" : format === "magpie" ? "auto/<model>" : "claude-opus-4-8"
-                }
-                value={model}
-                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
-              />
-              {/* modal: this Popover's content is portaled to <body>, outside the Sheet's scroll lock,
-                  so without modal the list renders but cannot scroll. modal lets it hold the topmost scroll lock itself. */}
-              <Popover open={modelsOpen} onOpenChange={(o) => dispatch({ type: "modelsOpenChanged", open: o })} modal>
-                <PopoverTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="shrink-0"
-                    disabled={loadingModels || format === "bedrock-gateway"}
-                    onClick={loadModels}
-                    title={t("Load available models from the API")}
-                  >
-                    {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
-                  </Button>
-                </PopoverTrigger>
-                {models.length > 0 && (
-                  <PopoverContent className="w-80 gap-0 p-0" align="end">
-                    <div className="border-b p-1">
-                      <Input
-                        autoFocus
-                        className="h-8 border-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
-                        placeholder={t("Search {count} models…", { count: models.length })}
-                        value={modelQuery}
-                        onChange={(e) => dispatch({ type: "modelQueryChanged", query: e.target.value })}
-                        spellCheck={false}
-                        aria-label={t("Search models")}
-                      />
-                    </div>
-                    <div className="max-h-64 overflow-y-auto overscroll-contain p-1">
-                      {filteredModels.length === 0 ? (
-                        <p className="px-2 py-6 text-center text-muted-foreground text-xs">
-                          {t("No model matches “{query}”", { query: modelQuery.trim() })}
-                        </p>
-                      ) : (
-                        filteredModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                            onClick={() => dispatch({ type: "modelPicked", model: m })}
-                          >
-                            {m}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  </PopoverContent>
-                )}
-              </Popover>
-            </div>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-base-url">
-              {format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}
-            </Label>
-            <Input
-              id="p-base-url"
-              className="font-mono"
-              placeholder={basePlaceholder}
-              value={baseUrl}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
-            />
-            {compatPreset && (
-              <p className="text-muted-foreground text-xs">
-                End the base URL at <code className="font-mono">/v1</code> — the provider appends{" "}
-                <code className="font-mono">/chat/completions</code> itself. A full endpoint URL is accepted and
-                trimmed. Left empty, this profile uses OpenAI&apos;s public endpoint rather than your own.
-              </p>
-            )}
-          </div>
+          )}
 
           {format === "bedrock-gateway" && (
             <div className="grid gap-2">
@@ -924,24 +871,6 @@ function ProfileSheet({
               prompt_cache_key_mode: promptCacheKeyMode,
             }}
           />
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">{keyLabel}</Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
-              // A masked field with no autocomplete hint looks like this site's
-              // login password: password managers fill it and Save persists the
-              // wrong secret over the stored key. new-password keeps them out.
-              autoComplete="new-password"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-            />
-          </div>
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
@@ -1167,13 +1096,210 @@ function ProfileSheet({
             onChange={(r) => dispatch({ type: "formFieldChanged", patch: { retry: r } })}
           />
         </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+
+  return (
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && isNew) draft.current = form;
+        onOpenChange(next);
+      }}
+    >
+      <SheetContent
+        side="right"
+        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
+      >
+        <SheetHeader className="px-4">
+          <SheetTitle className="flex items-center gap-2">
+            {isNew ? t("New model profile") : t("Edit: {name}", { name: profile?.name ?? "" })}
+            {profile?.is_default && (
+              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
+                {t("Active")}
+              </Badge>
+            )}
+          </SheetTitle>
+          <SheetDescription>
+            {isNew
+              ? t("New profiles are not activated automatically; use 'Set as active' on its card to enable it.")
+              : t("Click save after editing; saving the active profile takes effect immediately for all agents.")}
+          </SheetDescription>
+        </SheetHeader>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid gap-2">
+              <Label htmlFor="p-name">{t("Name")}</Label>
+              <Input
+                id="p-name"
+                placeholder={t("e.g. OpenAI production")}
+                value={name}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="p-format">{t("Format")}</Label>
+              <Select
+                value={compatPreset ? OPENAI_COMPATIBLE_PRESET : format}
+                onValueChange={(v) => {
+                  // The preset is not a wire format: it selects openai and is
+                  // remembered only for the placeholder and the hint below.
+                  const preset = v === OPENAI_COMPATIBLE_PRESET;
+                  dispatch({
+                    type: "formFieldChanged",
+                    patch: { compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) },
+                  });
+                }}
+              >
+                <SelectTrigger id="p-format">
+                  <SelectValue placeholder={t("Select a format")} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="anthropic">Anthropic</SelectItem>
+                  <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
+                  <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
+                  <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
+                  <SelectItem value="magpie">{t("Magpie (local gateway, no key needed)")}</SelectItem>
+                  <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="p-model">{t("Model")}</Label>
+            <div className="flex gap-2">
+              <Input
+                id="p-model"
+                className="font-mono"
+                placeholder={
+                  format === "ollama" ? "llama3.2" : format === "magpie" ? "auto/<model>" : "claude-opus-4-8"
+                }
+                value={model}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
+              />
+              <ModelCatalog onPick={(preset) => dispatch({ type: "catalogPicked", preset, isNew })} />
+              {/* Modal popovers own their scroll lock outside the sheet's portal. */}
+              <Popover open={modelsOpen} onOpenChange={(o) => dispatch({ type: "modelsOpenChanged", open: o })} modal>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="shrink-0"
+                    disabled={loadingModels || format === "bedrock-gateway"}
+                    onClick={() => loadModels()}
+                    title={t("Load available models from the API")}
+                  >
+                    {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+                  </Button>
+                </PopoverTrigger>
+                {models.length > 0 && (
+                  <PopoverContent className="w-80 gap-0 p-0" align="end">
+                    <div className="border-b p-1">
+                      <Input
+                        autoFocus
+                        className="h-8 border-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
+                        placeholder={t("Search {count} models…", { count: models.length })}
+                        value={modelQuery}
+                        onChange={(e) => dispatch({ type: "modelQueryChanged", query: e.target.value })}
+                        spellCheck={false}
+                        aria-label={t("Search models")}
+                      />
+                    </div>
+                    <div className="max-h-64 overflow-y-auto overscroll-contain p-1">
+                      {filteredModels.length === 0 ? (
+                        <p className="px-2 py-6 text-center text-muted-foreground text-xs">
+                          {t("No model matches “{query}”", { query: modelQuery.trim() })}
+                        </p>
+                      ) : (
+                        filteredModels.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+                            onClick={() => dispatch({ type: "modelPicked", model: m })}
+                          >
+                            {m}
+                            {state.models.limits?.[m]?.context_window && (
+                              <span className="ml-2 text-muted-foreground">
+                                {t("Context: {size}", { size: state.models.limits[m].context_window })}
+                              </span>
+                            )}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </PopoverContent>
+                )}
+              </Popover>
+            </div>
+            <ProfileWindowHint info={windowInfo} onUse={() => dispatch({ type: "useSuggestedContext" })} />
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="p-base-url">{baseLabel}</Label>
+            <Input
+              id="p-base-url"
+              className="font-mono"
+              placeholder={basePlaceholder}
+              value={baseUrl}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
+            />
+            {(() => {
+              const suggestedUrl = suggestedBaseUrlFor(state.form);
+              if (!suggestedUrl) return null;
+              return (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground text-xs">
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    className="h-auto max-w-full whitespace-normal break-all p-0 text-left font-mono text-xs"
+                    onClick={() => dispatch({ type: "formFieldChanged", patch: { baseUrl: suggestedUrl } })}
+                  >
+                    {t("Use {url}", { url: suggestedUrl })}
+                  </Button>
+                </div>
+              );
+            })()}
+            {compatPreset && (
+              <p className="text-muted-foreground text-xs">
+                {t("Enter the OpenAI-compatible base URL from your provider or gateway, usually ending in /v1.")}
+              </p>
+            )}
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="p-api-key">{keyLabel}</Label>
+            <Input
+              id="p-api-key"
+              type="password"
+              placeholder={keyPlaceholder}
+              value={apiKey}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
+              // A masked field with no autocomplete hint looks like this site's
+              // login password: password managers fill it and Save persists the
+              // wrong secret over the stored key. new-password keeps them out.
+              autoComplete="new-password"
+              spellCheck={false}
+              data-1p-ignore="true"
+              data-lpignore="true"
+            />
+          </div>
+
+          {advancedSettings}
+        </div>
 
         <div className="flex gap-2 border-t px-4 py-3">
           <Button variant="outline" onClick={testConnection} disabled={testing}>
             {testing ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
             {testing ? t("Testing…") : t("Test connection")}
           </Button>
-          <Button onClick={save} disabled={saving} className="flex-1">
+          <Button onClick={save} disabled={saveDisabled} className="flex-1">
             {saving && <Loader2Icon className="animate-spin" />}
             {!saving && (isNew ? <PlusIcon /> : <SaveIcon />)}
             {isNew ? t("Create") : t("Save")}
@@ -1189,34 +1315,33 @@ function ProfileSheet({
 export default function LLMPage() {
   const [tab, setTab] = useQueryState("tab", "profiles", ["profiles", "retry"]);
   const [state, dispatch] = React.useReducer(llmPageReducer, initialLLMPageState);
-  const { profiles, pool } = state.data;
   const { poolOpen } = state;
   // The drawer's open flag and its content are stored separately (see LLMProfileEditor). editing = null means create.
   const { open: editOpen, profile: editing } = state.editor;
-  const openEditor = React.useCallback((p: LLMProfile | null) => dispatch({ type: "editorOpened", profile: p }), []);
+  const openEditor = (p: LLMProfile | null) => {
+    if (p && !profilesFresh) return;
+    dispatch({ type: "editorOpened", profile: p });
+  };
   const setEditOpen = React.useCallback((open: boolean) => dispatch({ type: "editorOpenChanged", open }), []);
   const setPoolOpen = React.useCallback((open: boolean) => dispatch({ type: "poolOpenChanged", open }), []);
 
-  const loadPool = React.useCallback(async () => {
-    try {
-      dispatch({ type: "poolLoaded", pool: await api.llmPool() });
-    } catch {
-      /* ignore */
-    }
-  }, []);
+  const queryClient = useQueryClient();
+  const profilesQuery = useQuery({ queryKey: queryKeys.llmProfiles(), queryFn: api.llmProfiles });
+  const profiles = profilesQuery.data ?? [];
+  const profilesRead = useReadState(queryKeys.llmProfiles());
+  const profilesFresh = profilesRead.fresh;
+  // The cooldown countdown is the remaining seconds computed by the backend — fetched on a timer only while the drawer is open and some profile is unhealthy, to keep it ticking.
+  const pollPool = (p?: LLMPoolStatus) => poolOpen && !!p?.enabled && p.chain.some((m) => m.state !== "ok");
+  const poolQuery = useQuery({
+    queryKey: queryKeys.llmPool(),
+    queryFn: api.llmPool,
+    refetchInterval: (q) => (pollPool(q.state.data) ? 10_000 : false),
+    refetchOnWindowFocus: (q) => pollPool(q.state.data) && POLL.refetchOnWindowFocus,
+  });
+  const pool = poolQuery.data ?? null;
 
-  const load = React.useCallback(async () => {
-    try {
-      dispatch({ type: "profilesLoaded", profiles: await api.llmProfiles() });
-    } catch {
-      /* ignore */
-    }
-    await loadPool();
-  }, [loadPool]);
-
-  React.useEffect(() => {
-    void load();
-  }, [load]);
+  const loadPool = () => refreshQueries(queryClient, { queryKey: queryKeys.llmPool() });
+  const load = () => Promise.all([refreshQueries(queryClient, { queryKey: queryKeys.llmProfiles() }), loadPool()]);
 
   // The health badge on each card reads pool state by profile id.
   const health = React.useMemo(() => {
@@ -1226,6 +1351,7 @@ export default function LLMPage() {
   }, [pool]);
 
   async function activate(id: string, name: string) {
+    if (!profilesRead.seen) return;
     try {
       await api.activateLLMProfile(id);
       toast.success(t("Activated: {name}", { name }));
@@ -1236,6 +1362,7 @@ export default function LLMPage() {
   }
 
   async function remove(p: LLMProfile) {
+    if (!profilesRead.seen) return;
     if (p.is_default) {
       toast.error(t("Cannot delete the active profile"));
       return;
@@ -1353,7 +1480,7 @@ export default function LLMPage() {
                         size="sm"
                         variant="outline"
                         className="flex-1"
-                        disabled={p.is_default}
+                        disabled={p.is_default || !profilesRead.seen}
                         onClick={(e) => {
                           e.stopPropagation();
                           void activate(p.id, p.name);
@@ -1365,6 +1492,7 @@ export default function LLMPage() {
                         size="icon"
                         variant="outline"
                         aria-label={t("Delete profile")}
+                        disabled={!profilesRead.seen}
                         onClick={(e) => {
                           e.stopPropagation();
                           void remove(p);
@@ -1377,7 +1505,15 @@ export default function LLMPage() {
                 </Card>
               );
             })}
-            {profiles.length === 0 && (
+            {!profilesQuery.data &&
+              (profilesQuery.isError ? (
+                <div className="col-span-full">
+                  <ReadErrorNotice error={profilesQuery.error} onRetry={() => void load()} />
+                </div>
+              ) : (
+                <p className="col-span-full p-10 text-center text-muted-foreground text-sm">{t("Loading…")}</p>
+              ))}
+            {profilesQuery.data && profiles.length === 0 && (
               <div className="col-span-full rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
                 {t('No model profiles yet — click "Create" in the top right to add the first one.')}
               </div>
@@ -1390,8 +1526,14 @@ export default function LLMPage() {
         </TabsContent>
       </Tabs>
 
-      <ProfileSheet profile={editing} open={editOpen} onOpenChange={setEditOpen} onSaved={() => void load()} />
-      <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
+      <ProfileSheet
+        profile={editing}
+        ready={profilesFresh}
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        onSaved={() => void load()}
+      />
+      <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} error={poolQuery.error} onReload={loadPool} />
     </div>
   );
 }
