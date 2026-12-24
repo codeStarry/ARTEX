@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -122,6 +123,13 @@ func (s *Server) probeTargetLivenessDefault(ctx context.Context, ev traffic.Targ
 		if !s.probeTargetGateAllowed(dctx, taskID, h, p, scheme) {
 			return nil, errTargetProbeBlocked
 		}
+		if pol.Chain != nil && pol.Chain.ResolveMode == sandbox.EgressResolveRemote {
+			if err := pol.CheckHostWithoutResolve(dctx, h); err != nil {
+				return nil, err
+			}
+			conn, _, err := pol.DialTarget(dctx, h, p, "target_health")
+			return conn, err
+		}
 		pinned, err := pol.Check(dctx, h, p, "target_health")
 		if err != nil {
 			return nil, err
@@ -132,6 +140,10 @@ func (s *Server) probeTargetLivenessDefault(ctx context.Context, ev traffic.Targ
 		}
 		if blocked {
 			return nil, errTargetProbeBlocked
+		}
+		if pol.Chain != nil {
+			conn, _, err := pol.DialTarget(dctx, h, p, "target_health")
+			return conn, err
 		}
 		dctx = intercept.WithSandboxIdentity(dctx, h, pinned)
 		dctx = intercept.WithTargetScope(dctx, scope)

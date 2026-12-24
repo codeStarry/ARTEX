@@ -108,7 +108,7 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		capReq.on = true
 		capReq.token = req.Capture.Token
 	}
-	tc, err = b.ensureTaskStateCapture(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq)
+	tc, err = b.ensureTaskStateCaptureEgress(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capReq, req.Egress)
 	if err != nil {
 		return out, err
 	}

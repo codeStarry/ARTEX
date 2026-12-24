@@ -106,6 +106,12 @@ type SandboxRunInfo struct {
 	ResolveDeny func(context.Context) ([]sandbox.DenyRule, error)
 	// DenyRules are the block rules layered over the allowlists.
 	DenyRules []sandbox.DenyRule
+	// Egress is the task's egress-chain configuration. nil keeps the
+	// pre-chain (direct) path. RefreshEgress, when non-nil, reloads it on each
+	// sandbox execution so a chain change or a chain read failure applies
+	// immediately and fails closed.
+	Egress        *sandbox.ExecEgress
+	RefreshEgress func(context.Context) (*sandbox.ExecEgress, error)
 }
 
 type sandboxCtxKey struct{}
@@ -143,6 +149,13 @@ func CurrentSandboxRunInfo(ctx context.Context) (SandboxRunInfo, error) {
 			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read block rules: %w", err)
 		}
 		info.DenyRules = deny
+	}
+	if info.RefreshEgress != nil {
+		egress, err := info.RefreshEgress(ctx)
+		if err != nil {
+			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read egress chain: %w", err)
+		}
+		info.Egress = egress
 	}
 	return info, nil
 }
@@ -211,6 +224,13 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		}
 		return sandbox.ExecResponse{}, err
 	}
+	if info.Egress != nil && info.Egress.Chain != nil {
+		// An older runner ignores ExecRequest.Egress and would dial directly.
+		// Only a runner that advertises chain support may receive a chain.
+		if err := CheckRunnerEgressChain(ctx, ex); err != nil {
+			return sandbox.ExecResponse{}, err
+		}
+	}
 	meta := bashSandboxExecMetaFrom(ctx)
 	capCfg := sandboxCapture(ex)
 	if capCfg != nil && meta.callToken != "" {
@@ -226,6 +246,7 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeCIDRs:   info.ScopeCIDRs,
 		DenyRules:    info.DenyRules,
 		Capture:      capCfg,
+		Egress:       info.Egress,
 	}
 	if info.PinPathGrants != nil {
 		grants, release, err := info.PinPathGrants(ctx)
@@ -253,6 +274,31 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ex.OnUnavailable(info.TaskID, err)
 	}
 	return resp, err
+}
+
+// CheckRunnerEgressChain refuses a chain-bearing request to a runner that
+// does not report EgressChain in its health response. A runner without the
+// report would ignore ExecRequest.Egress and connect directly.
+func CheckRunnerEgressChain(ctx context.Context, ex *SandboxExecutor) error {
+	if ex == nil || ex.Runner == nil {
+		return fmt.Errorf("%w: runner client is not configured", sandbox.ErrRunnerUnavailable)
+	}
+	hc, ok := ex.Runner.(interface {
+		Health(context.Context) (sandbox.HealthResponse, error)
+	})
+	if !ok {
+		return fmt.Errorf("runner does not report egress chain support; refusing to send a chain (it would ignore it and dial directly)")
+	}
+	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	h, err := hc.Health(hctx)
+	if err != nil {
+		return fmt.Errorf("%w: check runner egress chain support: %v", sandbox.ErrRunnerUnavailable, err)
+	}
+	if !h.EgressChain {
+		return fmt.Errorf("runner does not support egress chains; refusing to send one (it would ignore it and dial directly)")
+	}
+	return nil
 }
 
 // sandboxCapture is the capture state of an exec request: nil while capture is
@@ -543,7 +589,8 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 		// rule set is picked up without a new run.
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
-	if info.RefreshScope != nil || info.ResolveScope != nil || info.ResolveDeny != nil {
+	applySandboxEgress(pol, info.Egress)
+	if info.RefreshScope != nil || info.ResolveScope != nil || info.ResolveDeny != nil || info.RefreshEgress != nil {
 		pol.Reload = func(ctx context.Context) (*sandbox.EgressPolicy, error) {
 			fresh, err := CurrentSandboxRunInfo(context.WithValue(ctx, sandboxCtxKey{}, info))
 			if err != nil {
@@ -558,10 +605,22 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 			if err := current.SetDeny(fresh.DenyRules); err != nil {
 				return nil, fmt.Errorf("refresh deny rules: %w", err)
 			}
+			applySandboxEgress(current, fresh.Egress)
 			return current, nil
 		}
 	}
 	return pol
+}
+
+// applySandboxEgress copies the task's chain onto a panel-side policy. Once a
+// chain is configured it is the only target egress source; a nil chain keeps
+// the pre-chain behaviour.
+func applySandboxEgress(pol *sandbox.EgressPolicy, egress *sandbox.ExecEgress) {
+	if pol == nil || egress == nil || egress.Chain == nil {
+		return
+	}
+	chain := *egress.Chain
+	pol.Chain = &chain
 }
 
 // RecordingProxyPin makes dial open every upstream connection of the client
@@ -773,6 +832,30 @@ func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context)
 			// The recording proxy itself, not a target: the proxy connects to
 			// the target, and the pin makes that connection one of policy's.
 			return dialRecordingProxyHop(ctx, label, policy, policyFn, hop, network, baseDial)
+		}
+		chainActive, chainErr := policy.ChainActive(ctx)
+		if chainErr != nil {
+			return nil, fmt.Errorf("sandbox %s blocked: cannot read the task egress chain policy: %w", label, chainErr)
+		}
+		if chainActive {
+			// A configured chain is the target egress source. DialTarget runs
+			// the same scope check and pins the address in local mode, or hands
+			// the unresolved name to the chain in remote mode, and never falls
+			// back to baseDial. The URL/host target gate already ran upstream;
+			// this dial replaces the address-level gate leg for chained paths.
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox %s blocked invalid target %q: %w", label, addr, err)
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port <= 0 || port > 65535 {
+				return nil, fmt.Errorf("sandbox %s blocked invalid port %q", label, portStr)
+			}
+			conn, _, err := policy.DialTarget(ctx, host, port, label)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
+			}
+			return conn, nil
 		}
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {

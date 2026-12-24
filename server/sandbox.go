@@ -162,6 +162,12 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		}
 		return append(rules, block...), nil
 	}
+	info.RefreshEgress = func(ctx context.Context) (*sandbox.ExecEgress, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return loadTaskExecEgress(pg, taskID)
+	}
 	return info
 }
 
@@ -339,11 +345,17 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 		log.Printf("[sandbox] task %s: read global block rules: %v", taskID, err)
 		errs = append(errs, fmt.Errorf("asset_intercept_rules: %w", err))
 	}
+	if egress, err := loadTaskExecEgress(pg, taskID); err != nil {
+		errs = append(errs, fmt.Errorf("egress_chain: %w", err))
+	} else {
+		info.Egress = egress
+	}
 	if len(errs) != 0 {
 		// The initial caller can use this value without consulting the error.
 		// Never expose partial grants if reading or validating the policy failed.
 		info.ScopeDomains = nil
 		info.ScopeCIDRs = nil
+		info.Egress = nil
 	}
 	if ignoredDenyKinds > 0 {
 		log.Printf("[sandbox] task %s: %d block rule(s) have no network-layer equivalent; target gate still enforces them", taskID, ignoredDenyKinds)
@@ -355,6 +367,43 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 		return info.DenyRules[i].Pattern < info.DenyRules[j].Pattern
 	})
 	return info, errors.Join(errs...)
+}
+
+// loadTaskExecEgress resolves the task's effective egress chain and builds the
+// exec/MCP configuration. nil means no chain applies (direct behaviour). A
+// disabled explicit override is an error, never a silent direct connection.
+func loadTaskExecEgress(pg *db.DB, taskID string) (*sandbox.ExecEgress, error) {
+	if pg == nil {
+		return nil, errors.New("no database")
+	}
+	tid, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || tid <= 0 {
+		return nil, fmt.Errorf("invalid task id %q", taskID)
+	}
+	rec, explicit, err := pg.ResolveTaskEgressChain(tid)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, nil
+	}
+	if !rec.Enabled {
+		if explicit {
+			return nil, fmt.Errorf("task egress chain %d is disabled", rec.ID)
+		}
+		return nil, nil
+	}
+	if rec.RequireHealthy && !egressChainHealthy(*rec) {
+		return nil, fmt.Errorf("egress chain %d is not healthy (require_healthy); run a fresh exit IP check", rec.ID)
+	}
+	chain := rec.RuntimeChain()
+	return &sandbox.ExecEgress{
+		Chain:           &chain,
+		CheckURLs:       append([]string(nil), rec.CheckURLs...),
+		ExpectedExitIPs: append([]string(nil), rec.ExpectedExitIPs...),
+		RequireHealthy:  rec.RequireHealthy,
+		CheckIntervalMS: rec.CheckIntervalSeconds * 1000,
+	}, nil
 }
 
 // emptyEgressScopeWarning describes the chat-spawn scope trap (#830): the task

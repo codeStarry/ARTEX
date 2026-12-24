@@ -84,6 +84,9 @@ type MCPRequest struct {
 	// Capture carries the recording proxy CA/token while traffic capture is on,
 	// matching ExecRequest, so a task's MCP browser trusts the MITM CA.
 	Capture *ExecCapture `json:"capture,omitempty"`
+	// Egress carries the same chain configuration as ExecRequest, so browser
+	// and MCP containers never get a proxy with different egress semantics.
+	Egress *ExecEgress `json:"egress,omitempty"`
 }
 
 type MCPTool struct {
@@ -122,12 +125,15 @@ func (rs *RunnerServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRunnerErr(w, 400, "invalid MCP request")
 		return
 	}
-	scope := ExecRequest{Argv: []string{"true"}, ScopeDomains: req.ScopeDomains, ScopeCIDRs: req.ScopeCIDRs, DenyRules: req.DenyRules, Capture: req.Capture}
+	scope := ExecRequest{Argv: []string{"true"}, ScopeDomains: req.ScopeDomains, ScopeCIDRs: req.ScopeCIDRs, DenyRules: req.DenyRules, Capture: req.Capture, Egress: req.Egress}
 	if err := ValidateExecRequest(&scope); err != nil {
 		writeRunnerErr(w, 400, "invalid MCP scope")
 		return
 	}
-	req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.Capture = scope.ScopeDomains, scope.ScopeCIDRs, scope.DenyRules, scope.Capture
+	if rs.rejectUnsupportedEgress(w, scope.Egress) {
+		return
+	}
+	req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.Capture, req.Egress = scope.ScopeDomains, scope.ScopeCIDRs, scope.DenyRules, scope.Capture, scope.Egress
 	b, ok := rs.backend.(MCPRunner)
 	if !ok {
 		writeRunnerErr(w, 400, "task-scoped stdio MCP requires the Docker backend")

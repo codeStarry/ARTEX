@@ -67,6 +67,9 @@ type EgressLogEntry struct {
 	Protocol   string `json:"protocol"`
 	Decision   string `json:"decision"`
 	Bytes      int64  `json:"bytes"`
+	// Resolution marks an allow whose target name was resolved by the chain
+	// itself: ResolvedIP is empty and IP-level scope checks did not run.
+	Resolution string `json:"resolution,omitempty"`
 }
 
 // EgressLogger writes JSONL connection records to stdout and optionally a per-task file.
@@ -158,6 +161,17 @@ type EgressPolicy struct {
 	// filter exposes for ADBEndpoints. Empty refuses all ADB protocol streams
 	// on those endpoints.
 	ADBSerial string
+	// Chain, when set, tunnels every target connection through the ordered
+	// hops. Any chain failure is final: there is no direct fallback.
+	Chain *EgressChain
+	// ChainGate, when set, is consulted before any chain dial. A non-nil
+	// error refuses the connection with the kill_switch audit decision.
+	ChainGate func() error
+	// AllowAll makes the policy skip task scope and IP allow checks. It is
+	// only for the trusted egress-chain gateway, which has no task scope; the
+	// per-task egress proxy keeps its allowlist. Such a policy is never built
+	// from an exec request.
+	AllowAll bool
 
 	domainSet    map[string]struct{}
 	domainSetLen int
@@ -613,6 +627,32 @@ func (p *EgressPolicy) AllowsDomain(host string) bool {
 	return current.domainAllowed(host)
 }
 
+// ChainActive reports whether the policy currently has an egress chain,
+// including one loaded through Reload. A reload error is returned instead of
+// falling back to the last known state.
+func (p *EgressPolicy) ChainActive(ctx context.Context) (bool, error) {
+	current, err := p.current(ctx)
+	if err != nil {
+		return false, err
+	}
+	return current.Chain != nil, nil
+}
+
+// CheckHostWithoutResolve enforces the domain/literal-IP rules of a remote
+// egress chain without resolving the name. It is for panel guards (browser)
+// that must accept a remote-resolved destination; IP-level checks cannot run.
+func (p *EgressPolicy) CheckHostWithoutResolve(ctx context.Context, host string) error {
+	current, err := p.current(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Chain == nil || current.Chain.ResolveMode != EgressResolveRemote {
+		return deniedf("host %q requires local resolution", host)
+	}
+	_, err = current.checkRemoteTarget(host)
+	return err
+}
+
 // Refresh only scope; preserve caller-owned transport and hard-deny constraints.
 func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	if p.Reload == nil {
@@ -637,6 +677,12 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	}
 	if p.Dialer != nil {
 		current.Dialer = p.Dialer
+	}
+	if p.Chain != nil {
+		current.Chain = p.Chain
+	}
+	if p.ChainGate != nil {
+		current.ChainGate = p.ChainGate
 	}
 	if p.Logger != nil {
 		current.Logger = p.Logger
@@ -785,6 +831,13 @@ const (
 	// hop (dial or CONNECT handshake), not of the target behind it. The failure
 	// stays visible in the audit log; target health ignores it.
 	EgressDecisionCaptureError = "capture_error"
+	// EgressDecisionChainError records a failed egress-chain hop or
+	// handshake. Target health ignores it, and the connection never retries
+	// directly.
+	EgressDecisionChainError = "chain_error"
+	// EgressDecisionKillSwitch records a connection refused by the chain
+	// health gate before any hop was dialled.
+	EgressDecisionKillSwitch = "kill_switch"
 )
 
 // resolve looks up the spelling DNS knows: Go's resolver does not map Unicode
@@ -832,6 +885,29 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
 	if h == "" {
 		return netip.Addr{}, deniedf("empty host")
+	}
+	if p.AllowAll {
+		if addr, err := netip.ParseAddr(h); err == nil {
+			return addr.Unmap(), nil
+		}
+		addrs, err := p.resolve(ctx, h)
+		if err != nil || len(addrs) == 0 {
+			if err == nil {
+				err = errors.New("no addresses")
+			}
+			return netip.Addr{}, fmt.Errorf("TARGET_RESOLVE_FAILED: %q is not resolvable (%v)", h, err)
+		}
+		var fallback netip.Addr
+		for _, raw := range addrs {
+			addr := raw.Unmap()
+			if addr.Is4() {
+				return addr, nil
+			}
+			if !fallback.IsValid() {
+				fallback = addr
+			}
+		}
+		return fallback, nil
 	}
 
 	// Literal IP target: blocked by a deny rule, otherwise allowed ONLY if
@@ -977,6 +1053,155 @@ func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, pr
 	return conn, addr, nil
 }
 
+// DialTarget opens a target connection through the configured egress chain.
+// With no chain it is exactly DialPinned. With a chain:
+//   - the optional ChainGate runs first and refuses with kill_switch;
+//   - in remote mode only the domain policy is checked and the name is handed
+//     to the chain unresolved (resolved_ip is empty, resolution=remote);
+//   - in local mode the existing scope check runs and the pinned IP is dialled
+//     through the chain;
+//   - a SOCKS5 ADB endpoint keeps its explicit platform exception and is
+//     dialled directly, outside the target chain;
+//   - a chain failure returns ErrEgressChain and never falls back to a direct
+//     dial.
+func (p *EgressPolicy) DialTarget(ctx context.Context, host string, port int, protocol string) (net.Conn, netip.Addr, error) {
+	if p.Reload != nil {
+		current, err := p.current(ctx)
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+		return current.DialTarget(ctx, host, port, protocol)
+	}
+	if p.Chain == nil {
+		return p.DialPinned(ctx, host, port, protocol)
+	}
+	if p.ChainGate != nil {
+		if err := p.ChainGate(); err != nil {
+			p.logDecision(host, port, "", protocol, EgressDecisionKillSwitch, 0)
+			return nil, netip.Addr{}, fmt.Errorf("%w: %v", ErrEgressKillSwitch, err)
+		}
+	}
+	if port <= 0 || port > 65535 {
+		p.logDecision(host, port, "", protocol, "deny", 0)
+		return nil, netip.Addr{}, deniedf("invalid port %d", port)
+	}
+	chain := *p.Chain
+	if err := NormalizeEgressChain(&chain); err != nil {
+		p.logDecision(host, port, "", protocol, EgressDecisionChainError, 0)
+		return nil, netip.Addr{}, fmt.Errorf("%w: invalid chain configuration: %v", ErrEgressChain, err)
+	}
+	dialer, err := NewChainDialer(chain, nil)
+	if err != nil {
+		p.logDecision(host, port, "", protocol, EgressDecisionChainError, 0)
+		return nil, netip.Addr{}, fmt.Errorf("%w: invalid chain configuration: %v", ErrEgressChain, err)
+	}
+
+	// ADB endpoints are an explicit platform exception: exactly the endpoints
+	// the SOCKS5 path already allows stay direct and never enter the target
+	// chain.
+	if strings.HasSuffix(protocol, "socks5") {
+		h := strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "["))
+		if rawAddr, err := netip.ParseAddr(h); err == nil && rawAddr.Zone() == "" && p.IsADBEndpoint(rawAddr.Unmap(), port) {
+			return p.DialPinned(ctx, host, port, protocol)
+		}
+	}
+
+	if chain.ResolveMode == EgressResolveRemote {
+		addr, err := p.checkRemoteTarget(host)
+		if err != nil {
+			decision := "deny"
+			if errors.Is(err, ErrEgressDNS) {
+				decision = EgressDecisionResolveFailed
+			}
+			ip := ""
+			if addr.IsValid() {
+				ip = addr.String()
+			}
+			p.logDecision(host, port, ip, protocol, decision, 0)
+			return nil, addr, err
+		}
+		targetHost := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+		conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(targetHost, strconv.Itoa(port)))
+		if derr != nil {
+			p.logChainDialError(ctx, host, port, protocol, netip.Addr{})
+			return nil, netip.Addr{}, derr
+		}
+		// The handler logs the final allow with the byte count.
+		return conn, netip.Addr{}, nil
+	}
+
+	addr, err := p.Check(ctx, host, port, protocol)
+	if err != nil {
+		return nil, addr, err
+	}
+	if strings.HasSuffix(protocol, "socks5") && p.IsADBEndpoint(addr, port) {
+		conn, derr := p.dialPinnedAddr(ctx, host, port, addr, protocol)
+		if derr != nil {
+			return nil, addr, derr
+		}
+		return conn, addr, nil
+	}
+	if !strings.HasSuffix(protocol, "socks5") && p.IsADBEndpoint(addr, port) {
+		p.logDecision(host, port, addr.String(), protocol, "deny_adb", 0)
+		return nil, addr, deniedf("ADB endpoints are only reachable over filtered SOCKS5")
+	}
+	conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
+	if derr != nil {
+		p.logChainDialError(ctx, host, port, protocol, addr)
+		return nil, addr, derr
+	}
+	return conn, addr, nil
+}
+
+// checkRemoteTarget checks an explicitly remote-resolved destination without
+// resolving it. Domain and literal-IP rules still apply; the IP checks on the
+// exit-resolved address cannot run here.
+func (p *EgressPolicy) checkRemoteTarget(host string) (netip.Addr, error) {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "" {
+		return netip.Addr{}, deniedf("empty host")
+	}
+	if p.AllowAll {
+		if addr, err := netip.ParseAddr(h); err == nil {
+			return addr.Unmap(), nil
+		}
+		return netip.Addr{}, nil
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if managementnet.Contains(addr) {
+			return addr, errManagementNetwork
+		}
+		if r, hit := p.deniedAddr(addr); hit {
+			return addr, deniedf("IP %s is %s", addr, denyReason(r))
+		}
+		if !p.ipInScopeCIDR(addr) {
+			return addr, deniedf("IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
+		}
+		return addr, nil
+	}
+	if r, hit := p.deniedDomain(h); hit {
+		return netip.Addr{}, deniedf("domain %q is %s", h, denyReason(r))
+	}
+	if !p.domainAllowed(h) {
+		return netip.Addr{}, deniedf("domain %q is not in task scope%s", h, egressScopeHint)
+	}
+	return netip.Addr{}, nil
+}
+
+func (p *EgressPolicy) logChainDialError(ctx context.Context, host string, port int, protocol string, addr netip.Addr) {
+	ip := ""
+	if addr.IsValid() {
+		ip = addr.String()
+	}
+	decision := EgressDecisionChainError
+	if errors.Is(ctx.Err(), context.Canceled) {
+		decision = EgressDecisionCancelled
+	}
+	p.logDecision(host, port, ip, protocol, decision, 0)
+}
+
 func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int, addr netip.Addr, protocol string) (net.Conn, error) {
 	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
 	dialFn := p.Dialer
@@ -998,6 +1223,13 @@ func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int
 
 func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision string, n int64) {
 	if p.Logger != nil {
+		resolution := ""
+		if ip == "" && decision == "allow" && p.Chain != nil {
+			chain := *p.Chain
+			if NormalizeEgressChain(&chain) == nil && chain.ResolveMode == EgressResolveRemote {
+				resolution = EgressResolutionRemote
+			}
+		}
 		p.Logger.Log(EgressLogEntry{
 			TaskID:     p.TaskID,
 			Host:       host,
@@ -1006,6 +1238,7 @@ func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision
 			Protocol:   protocol,
 			Decision:   decision,
 			Bytes:      n,
+			Resolution: resolution,
 		})
 	}
 }
@@ -1025,6 +1258,9 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 			return err
 		}
 		return current.CheckURL(ctx, rawURL)
+	}
+	if p.AllowAll {
+		return nil
 	}
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -1046,6 +1282,12 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
 		return deniedf("URL %q has no host", rawURL)
+	}
+	if p.Chain != nil && p.Chain.ResolveMode == EgressResolveRemote {
+		// The exit resolves the name: domain and literal-IP rules still apply,
+		// but the IP checks on the exit-resolved address cannot run here.
+		_, err := p.checkRemoteTarget(host)
+		return err
 	}
 	// Literal IP target: blocked by a deny rule, otherwise allowed ONLY if
 	// explicitly in ScopeCIDRs.

@@ -1402,6 +1402,32 @@ function TaskEgressCard({ taskId }: { taskId: string }) {
       <CardContent className="flex flex-col gap-3">
         {err ? <p className="text-xs text-red-500">{err}</p> : null}
         {view?.scope_error ? <p className="text-xs text-amber-600 dark:text-amber-400">{view.scope_error}</p> : null}
+        {view?.egress_chain ? (
+          <div className="flex flex-col gap-1 rounded-md border p-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium">{t("Egress chain")}</span>
+              <Badge variant={view.egress_chain.health === "healthy" ? "default" : "outline"}>
+                {view.egress_chain.health}
+              </Badge>
+              <Badge variant="outline">
+                {view.egress_chain.inherited ? t("inherited") : t("task override")}
+              </Badge>
+              {view.egress_chain.resolve_mode === "remote" ? (
+                <Badge variant="outline">{t("remote DNS: target IP not checked locally")}</Badge>
+              ) : null}
+            </div>
+            <div className="text-muted-foreground">
+              {view.egress_chain.name} · {t("Exit IP")}: {view.egress_chain.last_exit_ip ?? t("unknown")} ·{" "}
+              {t("checked at")}:{" "}
+              {view.egress_chain.last_check_at
+                ? formatShortDateTime(view.egress_chain.last_check_at)
+                : t("never")}
+            </div>
+            <a className="text-primary underline" href="/system/settings">
+              {t("Configure egress chain")}
+            </a>
+          </div>
+        ) : null}
 
         <div className="flex flex-col gap-1.5">
           <div className="text-muted-foreground text-xs">{t("Enforced allowlist")}</div>

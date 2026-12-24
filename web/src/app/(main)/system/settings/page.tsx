@@ -47,6 +47,7 @@ import {
 } from "./_state/system-settings-page.reducer";
 import { AgentOutputLanguageCard } from "./agent-output-language-card";
 import { NoiseProfileCard } from "./noise-profile-card";
+import { EgressChainCard } from "./egress-chain-card";
 import { ProxyPoolCard } from "./proxy-pool-card";
 import { SSRFVerificationCard } from "./ssrf-verification-card";
 
@@ -659,6 +660,7 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
 
+        <EgressChainCard />
         <ProxyPoolCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">

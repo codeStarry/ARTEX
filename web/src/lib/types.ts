@@ -1210,6 +1210,60 @@ export type ProxyPoolEntry = {
   check?: ProxyCheckResult;
 };
 
+export type EgressChainHop = {
+  type: "socks5" | "http" | "tor";
+  addr: string;
+  username?: string;
+  password?: string;
+  username_set?: boolean;
+  password_set?: boolean;
+};
+
+export type EgressChainHealth = "unknown" | "healthy" | "unhealthy" | "disabled";
+
+export type EgressChainCheckResult = {
+  ok: boolean;
+  exit_ip?: string;
+  exit_ip6?: string;
+  latency_ms: number;
+  checked_at: string;
+  error?: string;
+};
+
+export type EgressChain = {
+  id: number;
+  name: string;
+  hops: EgressChainHop[];
+  resolve_mode: "local" | "remote";
+  check_urls: string[];
+  expected_exit_ips: string[];
+  check_interval_seconds: number;
+  require_healthy: boolean;
+  kill_switch: boolean;
+  enabled: boolean;
+  active: boolean;
+  health: EgressChainHealth;
+  last_check_at: string | null;
+  last_check_ok: boolean | null;
+  last_exit_ip: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  check?: EgressChainCheckResult;
+};
+
+export type EgressChainInput = {
+  name: string;
+  hops: EgressChainHop[];
+  resolve_mode: "local" | "remote";
+  check_urls: string[];
+  expected_exit_ips: string[];
+  check_interval_seconds: number;
+  require_healthy: boolean;
+  kill_switch: boolean;
+  enabled: boolean;
+};
+
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 
 // GET /api/settings/noise: the current profile and its per-host counters (current minute, no reset).

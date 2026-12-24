@@ -203,6 +203,8 @@ services:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
       ARTEX_WORKER_IMAGE: ${ARTEX_WORKER_IMAGE:-artex-worker:local}
       ARTEX_EGRESS_PROXY_IMAGE: ${ARTEX_EGRESS_PROXY_IMAGE:-artex-egress-proxy:local}
+      ARTEX_EGRESS_GATEWAY_IMAGE: ${ARTEX_EGRESS_GATEWAY_IMAGE:-artex-egress-gateway:local}
+      ARTEX_EGRESS_CHAIN_NET: ${ARTEX_EGRESS_CHAIN_NET:-chain-net}
       # Extra operator bind mounts added to every worker (HOST:/mnt/extra/<subpath>[:ro], read-only, strictly under /mnt/extra outside /workspace); see .env.example.
       ARTEX_WORKER_EXTRA_BINDS: ${ARTEX_WORKER_EXTRA_BINDS:-}
       # Allowlist of host roots (comma-separated absolute paths) extra-bind sources
@@ -259,6 +261,25 @@ services:
       dockerfile: Dockerfile.egress-proxy
     image: artex-egress-proxy:local
     profiles: ["build-only"]
+  artex-egress-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.egress-gateway
+    image: artex-egress-gateway:local
+    profiles: ["build-only"]
+
+  artex-tor:
+    build:
+      context: .
+      dockerfile: Dockerfile.tor
+    image: artex-tor:local
+    restart: unless-stopped
+    mem_limit: 256m
+    pids_limit: 128
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [chain-net, egress-net]
+    profiles: ["tor"]
 
 networks:
   runner-net:
@@ -268,6 +289,10 @@ networks:
     driver: bridge
   capture-net:
     name: ${ARTEX_CAPTURE_NET:-capture-net}
+    driver: bridge
+    internal: true
+  chain-net:
+    name: ${ARTEX_EGRESS_CHAIN_NET:-chain-net}
     driver: bridge
     internal: true
 

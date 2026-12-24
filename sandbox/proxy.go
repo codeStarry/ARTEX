@@ -213,18 +213,19 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), egressErrorStatus(err))
 		return
 	}
-	addr, err := pol.Check(r.Context(), host, port, p.proto("https-connect"))
-	if err != nil {
-		http.Error(w, err.Error(), egressErrorStatus(err))
-		return
-	}
-	if pol.IsADBEndpoint(addr, port) {
-		pol.logDecision(host, port, addr.String(), p.proto("https-connect"), "deny_adb", 0)
-		http.Error(w, "egress denied: ADB endpoints are only reachable over filtered SOCKS5", http.StatusForbidden)
-		return
-	}
+	var addr netip.Addr
 	var up net.Conn
 	if p.Capture != nil {
+		addr, err = pol.Check(r.Context(), host, port, p.proto("https-connect"))
+		if err != nil {
+			http.Error(w, err.Error(), egressErrorStatus(err))
+			return
+		}
+		if pol.IsADBEndpoint(addr, port) {
+			pol.logDecision(host, port, addr.String(), p.proto("https-connect"), "deny_adb", 0)
+			http.Error(w, "egress denied: ADB endpoints are only reachable over filtered SOCKS5", http.StatusForbidden)
+			return
+		}
 		// The policy decides first, exactly as for a direct tunnel; only an
 		// allowed target is handed to the recording proxy.
 		if up, err = p.Capture.connect(r.Context(), net.JoinHostPort(host, strconv.Itoa(port)), callToken); err != nil {
@@ -239,7 +240,23 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "traffic capture upstream unavailable: "+err.Error(), http.StatusBadGateway)
 			return
 		}
-	} else if up, err = pol.dialPinnedAddr(r.Context(), host, port, addr, p.proto("https-connect")); err != nil {
+	} else if pol.Chain == nil {
+		// No chain configured: keep the pre-chain path byte for byte,
+		// including the explicit ADB refusal for HTTP CONNECT.
+		if addr, err = pol.Check(r.Context(), host, port, p.proto("https-connect")); err != nil {
+			http.Error(w, err.Error(), egressErrorStatus(err))
+			return
+		}
+		if pol.IsADBEndpoint(addr, port) {
+			pol.logDecision(host, port, addr.String(), p.proto("https-connect"), "deny_adb", 0)
+			http.Error(w, "egress denied: ADB endpoints are only reachable over filtered SOCKS5", http.StatusForbidden)
+			return
+		}
+		if up, err = pol.dialPinnedAddr(r.Context(), host, port, addr, p.proto("https-connect")); err != nil {
+			http.Error(w, err.Error(), egressErrorStatus(err))
+			return
+		}
+	} else if up, addr, err = pol.DialTarget(r.Context(), host, port, p.proto("https-connect")); err != nil {
 		http.Error(w, err.Error(), egressErrorStatus(err))
 		return
 	}
@@ -258,7 +275,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	n := relayBidirectional(clientConn, buf, up)
-	pol.logDecision(host, port, addr.String(), p.proto("https-connect"), "allow", n)
+	pol.logDecision(host, port, addrString(addr), p.proto("https-connect"), "allow", n)
 }
 
 func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
@@ -298,7 +315,7 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var up net.Conn
-		if up, addr, err = p.Policy.DialPinned(r.Context(), host, port, p.proto("http")); err != nil {
+		if up, addr, err = p.Policy.DialTarget(r.Context(), host, port, p.proto("http")); err != nil {
 			http.Error(w, err.Error(), egressErrorStatus(err))
 			return
 		}
@@ -319,7 +336,7 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		case viaCapture:
 			decision = EgressDecisionCaptureError
 		}
-		p.Policy.logDecision(host, port, addr.String(), p.proto("http"), decision, 0)
+		p.Policy.logDecision(host, port, addrString(addr), p.proto("http"), decision, 0)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -331,7 +348,7 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	n, _ := io.Copy(w, resp.Body)
-	p.Policy.logDecision(host, port, addr.String(), p.proto("http"), "allow", n)
+	p.Policy.logDecision(host, port, addrString(addr), p.proto("http"), "allow", n)
 }
 
 // ServeSOCKS5 accepts RFC 1928 SOCKS5 TCP CONNECT connections on ln using the same Policy.
@@ -425,7 +442,7 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 		_, _ = c.Write([]byte{0x05, socksReplyCode(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	up, addr, err := pol.DialPinned(ctx, host, port, p.proto("socks5"))
+	up, addr, err := pol.DialTarget(ctx, host, port, p.proto("socks5"))
 	if err != nil {
 		_, _ = c.Write([]byte{0x05, socksReplyCode(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -444,14 +461,21 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 		if refused {
 			decision = "deny_adb"
 		}
-		pol.logDecision(host, port, addr.String(), p.proto("socks5"), decision, n)
+		pol.logDecision(host, port, addrString(addr), p.proto("socks5"), decision, n)
 		return
 	}
 
 	_ = c.SetDeadline(time.Time{})
 	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	n := relayBidirectional(c, br, up)
-	pol.logDecision(host, port, addr.String(), p.proto("socks5"), "allow", n)
+	pol.logDecision(host, port, addrString(addr), p.proto("socks5"), "allow", n)
+}
+
+func addrString(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	return addr.String()
 }
 
 func relayBidirectional(client net.Conn, clientBuf io.Reader, upstream net.Conn) int64 {
@@ -531,6 +555,11 @@ func egressErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, ErrEgressDNS), errors.Is(err, ErrEgressUpstream):
 		return http.StatusBadGateway
+	case errors.Is(err, ErrEgressChain), errors.Is(err, ErrEgressKillSwitch):
+		// A chain or kill-switch failure is not a refusal of the destination
+		// and not a target dial result: answer 502 so no client reads it as a
+		// missing scope approval.
+		return http.StatusBadGateway
 	case errors.Is(err, ErrEgressDenied):
 		return http.StatusForbidden
 	}
@@ -554,6 +583,10 @@ func socksReplyCode(err error) byte {
 		return 0x04
 	case errors.Is(err, ErrEgressDenied):
 		return 0x02
+	case errors.Is(err, ErrEgressChain), errors.Is(err, ErrEgressKillSwitch):
+		// Chain failures are never reported as the target refusing the
+		// connection: general failure.
+		return 0x01
 	case !errors.Is(err, ErrEgressUpstream):
 		// Not a refusal of the target and not a dial result: general failure,
 		// never "not allowed by ruleset".

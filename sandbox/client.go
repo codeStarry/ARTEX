@@ -179,6 +179,28 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	return out, err
 }
 
+// CheckEgress runs the exit-IP self-check for a chain configuration on the
+// runner: POST /v1/egress/check.
+func (c *Client) CheckEgress(ctx context.Context, egress ExecEgress) (ChainCheckResult, error) {
+	if egress.Chain == nil {
+		return ChainCheckResult{}, fmt.Errorf("%w: missing egress chain", ErrBadRequest)
+	}
+	var out ChainCheckResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/egress/check", EgressCheckRequest{Egress: &egress}, &out)
+	return out, err
+}
+
+// StopEgress removes the task's egress proxy and chain gateway:
+// POST /v1/tasks/{id}/egress/stop.
+func (c *Client) StopEgress(ctx context.Context, taskID string) (StopEgressResponse, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return StopEgressResponse{}, err
+	}
+	var out StopEgressResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/egress/stop", nil, &out)
+	return out, err
+}
+
 // Exec calls POST /v1/tasks/{id}/exec.
 func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := ValidateTaskID(taskID); err != nil {

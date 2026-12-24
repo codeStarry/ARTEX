@@ -392,6 +392,33 @@ global egress proxy (the egress proxy dials targets, as it always did in sandbox
 are stored by host like every other capture. This is the Docker backend; the Kubernetes backend
 ignores the capture state.
 
+### Egress chain (optional)
+
+Settings → Egress chain configures an ordered chain of SOCKS5, HTTP CONNECT and Tor hops
+(`0051_egress_chain.sql`). With a chain configured, every target dial of the task egress proxy
+(`HTTP CONNECT`, plain HTTP and SOCKS5) goes through `EgressPolicy.DialTarget` and the
+`ChainDialer`: a failed hop returns `chain_error` and there is no direct fallback. Hop credentials
+are stored sealed (`egress_chains.hops`) and are never returned by the API.
+
+- `resolve_mode=remote` (default, forced by a `tor` hop): the exit resolves the target name.
+  Domain allow/deny rules still apply, but IP-CIDR, never-list and metadata-address checks on the
+  exit-resolved address cannot run locally. The UI marks this relaxation explicitly.
+- `resolve_mode=local`: the existing scope check and DNS pinning run in the proxy and the pinned
+  IP is handed to the chain.
+- ADB endpoints keep their exact SOCKS5 platform exception and do not enter the target chain.
+- `ARTEX_EGRESS_CHAIN` carries the validated chain JSON to `artex-egress-proxy`; the runner
+  rebuilds the proxy when the chain or check configuration changes and refuses a proxy image that
+  does not advertise `org.artex.egress.chain=1`.
+- `require_healthy` blocks exec/MCP until a fresh exit-IP check passes (results older than two
+  check intervals are unhealthy). Checks run on the runner (`POST /v1/egress/check`) and can be
+  triggered manually or by the periodic scheduler; `artex-egress-proxy --probe` prints one JSON
+  result without starting a listener.
+- `kill_switch=true`: the task proxy joins only the internal `chain-net` and reaches a per-task
+  chain gateway (`artex-chain-gw-<task>`), which is the only task container on `egress-net`. The
+  gateway runs the configured chain and has no direct fallback. See
+  `docs/egress-chain-implementation.md` for the remaining rollout items (panel target runtime,
+  Kubernetes parity).
+
 ### Operator Scope Writers & Archive Restore Semantics
 
 | Write path | Sets `approved_by_operator` | Notes |

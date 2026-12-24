@@ -239,6 +239,10 @@ worker remains confined to the intent it claimed.
   request/response evidence can be bound to a finding. In sandbox mode a worker's proxied HTTP(S)
   traffic is recorded too: the task's egress proxy checks each request against the task scope, then
   hands it to the recording proxy ([docs/SANDBOX.md](docs/SANDBOX.md#traffic-capture-of-worker-commands)).
+- **Egress chains**: route target traffic through ordered SOCKS5/HTTP/Tor hops configured in
+  Settings → Egress chain, with exit-IP self-checks and a fail-closed kill switch (a per-task chain
+  gateway on an internal network). See
+  [docs/SANDBOX.md](docs/SANDBOX.md#egress-chain-optional).
 - **Browser extension** (`extension/`) for authenticated targets: log in once (captcha, email OTP,
   2FA included), capture the session, and the requests/responses land in the same traffic store.
 

@@ -1,0 +1,38 @@
+# ARTEX egress-chain gateway: HTTP CONNECT + SOCKS5 on the internal chain
+# network, every connection carried by ARTEX_EGRESS_CHAIN with no direct
+# fallback. Managed by the runner; never exposed on a host port.
+FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY landlock/ ./landlock/
+COPY sandbox/ ./sandbox/
+COPY internal/managementnet/ ./internal/managementnet/
+COPY cmd/artex-egress-gateway/ ./cmd/artex-egress-gateway/
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64|arm64) ;; \
+      *) echo "TARGETARCH must be amd64 or arm64, got '${TARGETARCH}'" >&2; exit 1 ;; \
+    esac; \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+      -ldflags="-s -w" \
+      -o /out/artex-egress-gateway ./cmd/artex-egress-gateway; \
+    go version -m /out/artex-egress-gateway | grep -q "GOARCH=${TARGETARCH}"
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+LABEL org.artex.egress.chain=1
+LABEL org.artex.egress.gateway=1
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin exec
+COPY --from=build /out/artex-egress-gateway /usr/local/bin/artex-egress-gateway
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    machine="$(od -An -tx1 -j 18 -N 2 /usr/local/bin/artex-egress-gateway | tr -d '[:space:]')"; \
+    case "${arch}:${machine}" in \
+      amd64:3e00|arm64:b700) ;; \
+      *) echo "artex-egress-gateway architecture mismatch: image is ${arch}, ELF machine is ${machine}" >&2; exit 1 ;; \
+    esac
+USER 10001:10001
+EXPOSE 3128 1080
+ENTRYPOINT ["/usr/local/bin/artex-egress-gateway"]

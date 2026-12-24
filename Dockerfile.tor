@@ -1,0 +1,12 @@
+# Managed Tor SOCKS endpoint for an egress chain. It joins chain-net and
+# egress-net; no host port is published. The task egress proxy reaches only
+# its SOCKS listener on chain-net.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tor ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf 'SocksPort 0.0.0.0:9050\nLog notice stderr\nDataDirectory /var/lib/tor\n' > /etc/tor/torrc \
+    && mkdir -p /var/lib/tor && chown -R debian-tor:debian-tor /var/lib/tor /etc/tor/torrc
+USER debian-tor
+EXPOSE 9050
+ENTRYPOINT ["tor", "-f", "/etc/tor/torrc"]

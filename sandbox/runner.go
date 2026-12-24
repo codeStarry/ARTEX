@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/landlock"
 )
@@ -55,12 +56,61 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	}
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/mcp", rs.withAuth(rs.handleMCP))
 	rs.mux.HandleFunc("GET /v1/health", rs.withAuth(rs.handleHealth))
+	rs.mux.HandleFunc("POST /v1/egress/check", rs.withAuth(rs.handleEgressCheck))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.handleExec))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec/{exec_id}/cancel", rs.withAuth(rs.handleCancelExec))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/egress/stop", rs.withAuth(rs.handleStopEgress))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}/idle", rs.withAuth(rs.handleDeleteIdle))
 	return rs, nil
+}
+
+// handleStopEgress removes the task's egress proxy and chain gateway. The
+// panel calls it when a chain becomes unhealthy, so existing tunnels are
+// closed instead of outliving the health decision.
+func (rs *RunnerServer) handleStopEgress(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if err := ValidateTaskID(taskID); err != nil {
+		writeRunnerErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	stopper, ok := rs.backend.(interface {
+		StopEgress(context.Context, string) error
+	})
+	if !ok {
+		writeRunnerErr(w, http.StatusConflict, "this runner backend does not support egress chain teardown")
+		return
+	}
+	if err := stopper.StopEgress(r.Context(), taskID); err != nil {
+		rs.writeBackendErr(w, err)
+		return
+	}
+	writeRunnerJSON(w, http.StatusOK, StopEgressResponse{Stopped: true})
+}
+
+// handleEgressCheck runs the exit-IP self-check for an operator-supplied chain
+// configuration. The check runs in the runner process, where the chain hops are
+// reachable, and never falls back to a direct request.
+func (rs *RunnerServer) handleEgressCheck(w http.ResponseWriter, r *http.Request) {
+	var req EgressCheckRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || req.Egress == nil || req.Egress.Chain == nil {
+		writeRunnerErr(w, http.StatusBadRequest, "invalid egress check request")
+		return
+	}
+	if err := ValidateExecEgress(req.Egress); err != nil {
+		writeRunnerErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rs.rejectUnsupportedEgress(w, req.Egress) {
+		return
+	}
+	urls := req.Egress.CheckURLs
+	if len(urls) == 0 {
+		urls = []string{"https://api.ipify.org"}
+	}
+	res := CheckChainWithExpectations(r.Context(), *req.Egress.Chain, urls, req.Egress.ExpectedExitIPs, 30*time.Second)
+	writeRunnerJSON(w, http.StatusOK, res)
 }
 
 // Handler returns the HTTP handler for artex-runner.
@@ -141,6 +191,9 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if reporter, ok := rs.backend.(interface{ LandlockMode() string }); ok {
 		resp.LandlockMode = reporter.LandlockMode()
 	}
+	if reporter, ok := rs.backend.(interface{ EgressChainSupported() bool }); ok {
+		resp.EgressChain = reporter.EgressChainSupported()
+	}
 	if !dockerOK {
 		writeRunnerJSON(w, http.StatusConflict, resp)
 		return
@@ -164,6 +217,9 @@ func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeRunnerErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if rs.rejectUnsupportedEgress(w, req.Egress) {
+		return
+	}
 	if d := req.droppedScope; len(d) > 0 {
 		if len(d) > 20 {
 			d = append(d[:20:20], fmt.Sprintf("... %d more", len(req.droppedScope)-20))
@@ -176,6 +232,23 @@ func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRunnerJSON(w, http.StatusOK, res)
+}
+
+// rejectUnsupportedEgress refuses a chain-bearing request on a backend that
+// does not implement it. Silently dropping the field would dial directly.
+func (rs *RunnerServer) rejectUnsupportedEgress(w http.ResponseWriter, egress *ExecEgress) bool {
+	if egress == nil || egress.Chain == nil {
+		return false
+	}
+	supported := false
+	if r, ok := rs.backend.(interface{ EgressChainSupported() bool }); ok {
+		supported = r.EgressChainSupported()
+	}
+	if !supported {
+		writeRunnerErr(w, http.StatusConflict, "this runner backend does not support egress chains")
+		return true
+	}
+	return false
 }
 
 func (rs *RunnerServer) handleCancelExec(w http.ResponseWriter, r *http.Request) {

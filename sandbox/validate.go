@@ -264,6 +264,9 @@ func ValidateExecRequest(req *ExecRequest) error {
 	if err := validateCapture(req.Capture); err != nil {
 		return err
 	}
+	if err := ValidateExecEgress(req.Egress); err != nil {
+		return err
+	}
 	return ValidateEnv(req.Env)
 }
 

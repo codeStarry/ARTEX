@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net/netip"
@@ -25,6 +26,12 @@ func envInt(name string, def int) int {
 }
 
 func main() {
+	probe := flag.Bool("probe", false, "run the exit-IP self-check from the configured egress chain and exit")
+	flag.Parse()
+	if *probe {
+		os.Exit(runProbe())
+	}
+
 	taskID := strings.TrimSpace(os.Getenv("ARTEX_TASK_ID"))
 	domains := sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_DOMAINS"))
 	cidrs := sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_CIDRS"))
@@ -74,6 +81,11 @@ func main() {
 	if err := policy.SetDeny(deny); err != nil {
 		log.Fatalf("[egress-proxy] invalid deny policy: %v", err)
 	}
+	chain, err := sandbox.ParseEgressChainEnv(os.Getenv(sandbox.EnvEgressChain))
+	if err != nil {
+		log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvEgressChain, err)
+	}
+	policy.Chain = chain
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -104,8 +116,50 @@ func main() {
 
 	httpAddr := fmt.Sprintf(":%d", httpPort)
 	socksAddr := fmt.Sprintf(":%d", socksPort)
-	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d adb=%d adb_serial=%t", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny), len(policy.ADBEndpoints), policy.ADBSerial != "")
+	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d adb=%d adb_serial=%t chain=%t", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny), len(policy.ADBEndpoints), policy.ADBSerial != "", policy.Chain != nil)
 	if err := proxy.ListenAndServe(ctx, httpAddr, socksAddr); err != nil {
 		log.Fatalf("[egress-proxy] failed: %v", err)
 	}
+}
+
+// runProbe executes the exit-IP check through the configured chain and prints
+// one JSON line. It starts no listener and never writes the audit log. Only
+// the sanitized error text reaches stdout; hop credentials never do.
+func runProbe() int {
+	writeResult := func(r sandbox.ChainCheckResult) {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			fmt.Println(`{"ok":false,"error":"probe result could not be encoded"}`)
+			return
+		}
+		fmt.Println(string(raw))
+	}
+	chain, err := sandbox.ParseEgressChainEnv(os.Getenv(sandbox.EnvEgressChain))
+	if err != nil {
+		writeResult(sandbox.ChainCheckResult{Error: "invalid egress chain configuration"})
+		return 1
+	}
+	if chain == nil {
+		writeResult(sandbox.ChainCheckResult{Error: "no egress chain is configured"})
+		return 1
+	}
+	cfg, err := sandbox.ParseEgressCheckEnv(os.Getenv(sandbox.EnvEgressCheck))
+	if err != nil {
+		writeResult(sandbox.ChainCheckResult{Error: err.Error()})
+		return 1
+	}
+	urls := []string{"https://api.ipify.org"}
+	var expected []string
+	if cfg != nil {
+		if len(cfg.CheckURLs) > 0 {
+			urls = cfg.CheckURLs
+		}
+		expected = cfg.ExpectedExitIPs
+	}
+	res := sandbox.CheckChainWithExpectations(context.Background(), *chain, urls, expected, sandbox.EgressChainHopTimeout*2)
+	writeResult(res)
+	if !res.OK {
+		return 1
+	}
+	return 0
 }

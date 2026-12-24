@@ -25,7 +25,12 @@ const (
 	EnvKeysRoot      = "ARTEX_KEYS_ROOT"
 	EnvTaskNetPrefix = "ARTEX_TASK_NET_PREFIX"
 	EnvEgressNet     = "ARTEX_EGRESS_NET"
-	EnvRunnerBackend = "ARTEX_RUNNER_BACKEND"
+	// EnvEgressChainNet is the internal network the task egress proxy and its
+	// chain gateway/Tor share. The proxy has no route to the internet in
+	// kill-switch mode.
+	EnvEgressChainNet     = "ARTEX_EGRESS_CHAIN_NET"
+	EnvEgressGatewayImage = "ARTEX_EGRESS_GATEWAY_IMAGE"
+	EnvRunnerBackend      = "ARTEX_RUNNER_BACKEND"
 	// EnvLandlockMode selects the worker filesystem policy: "enforce" (default,
 	// degrades with a warning where the kernel or runtime cannot enforce it),
 	// "required" (fails such an exec closed) or "off". See docs/SANDBOX.md.
@@ -49,6 +54,8 @@ const (
 	DefaultKeysRoot      = "/app/keys"
 	DefaultTaskNetPrefix = "artex-task-"
 	DefaultEgressNet     = "egress-net"
+	DefaultChainNet      = "chain-net"
+	DefaultGatewayImage  = "artex-egress-gateway:local"
 
 	DefaultProxyPort = 3128
 	DefaultSocksPort = 1080
@@ -66,6 +73,16 @@ const (
 	// EnvCaptureToken carries the recording proxy's capture token to a
 	// chained egress proxy (ExecCapture.Token).
 	EnvCaptureToken = "ARTEX_CAPTURE_TOKEN"
+	// EnvEgressChain carries the validated, compact JSON of the task's egress
+	// chain to the egress proxy and chain gateway. Old proxy images that do
+	// not understand it must never be used: the runner checks the image
+	// capability label before enabling a chain.
+	EnvEgressChain = "ARTEX_EGRESS_CHAIN"
+	// EnvEgressCheck carries the exit-IP check configuration for --probe.
+	EnvEgressCheck = "ARTEX_EGRESS_CHECK"
+	// ImageCapabilityEgressChain is the egress-proxy image label that marks
+	// support for ARTEX_EGRESS_CHAIN.
+	LabelEgressChainCapability = "org.artex.egress.chain"
 	// DefaultCaptureDirectPort is the egress proxy's direct leg: the recording
 	// proxy sends a chained connection back here, and it is checked, pinned
 	// and dialled like any other connection of the proxy.
@@ -110,7 +127,9 @@ const (
 
 	ComponentWorker = "worker"
 	ComponentProxy  = "egress-proxy"
-	ManagedByRunner = "artex-runner"
+	// ComponentChainGateway labels the per-task chain gateway container.
+	ComponentChainGateway = "chain-gateway"
+	ManagedByRunner       = "artex-runner"
 
 	WorkerUID = 10001
 	WorkerGID = 10001
@@ -133,6 +152,10 @@ const (
 // ProxyName is the Docker container name of a task's egress proxy. The worker
 // reaches it by that name through HTTP_PROXY and ALL_PROXY.
 func ProxyName(taskID string) string { return "artex-egress-" + taskID }
+
+// ChainGatewayName is the per-task chain gateway container name. It is only
+// on the internal chain network and the egress network, never host-published.
+func ChainGatewayName(taskID string) string { return "artex-chain-gw-" + taskID }
 
 // Typed client / runner errors.
 var (
@@ -220,10 +243,31 @@ type ExecRequest struct {
 	// worker trusts the recording CA; otherwise it only drops the panel's CA
 	// variables, whose paths do not exist in the worker.
 	Capture *ExecCapture `json:"capture,omitempty"`
+	// Egress carries the task's egress chain and exit-IP check configuration.
+	// nil keeps the pre-chain behaviour exactly.
+	Egress *ExecEgress `json:"egress,omitempty"`
 
 	// droppedScope holds the scope entries ValidateExecRequest dropped as
 	// invalid, for the runner's log.
 	droppedScope []string
+}
+
+// ExecEgress is the egress-chain configuration of one exec or MCP request.
+type ExecEgress struct {
+	// Chain is the ordered hop list. nil means direct (pre-chain) behaviour.
+	Chain *EgressChain `json:"chain,omitempty"`
+	// CheckURLs and ExpectedExitIPs configure the exit-IP self-check the
+	// runner/proxy can run with --probe. They never affect target scope.
+	CheckURLs       []string `json:"check_urls,omitempty"`
+	ExpectedExitIPs []string `json:"expected_exit_ips,omitempty"`
+	RequireHealthy  bool     `json:"require_healthy,omitempty"`
+	// CheckIntervalMS is the desired health-check interval in milliseconds.
+	CheckIntervalMS int `json:"check_interval_ms,omitempty"`
+}
+
+// EgressCheckRequest is the body of POST /v1/egress/check.
+type EgressCheckRequest struct {
+	Egress *ExecEgress `json:"egress"`
 }
 
 // ExecCapture is the traffic capture state of an exec request.
@@ -263,6 +307,11 @@ type KillResponse struct {
 	Killed bool `json:"killed"`
 }
 
+// StopEgressResponse is the response body for POST /v1/tasks/{id}/egress/stop.
+type StopEgressResponse struct {
+	Stopped bool `json:"stopped"`
+}
+
 // CancelExecResponse is the response body for POST /v1/tasks/{id}/exec/{exec_id}/cancel.
 type CancelExecResponse struct {
 	Canceled bool `json:"canceled"`
@@ -299,6 +348,10 @@ const (
 type HealthResponse struct {
 	// Configured mode only. An empty value means the backend did not report it.
 	LandlockMode string `json:"landlock_mode"`
+	// EgressChain reports that the runner accepts ExecEgress and its
+	// egress-proxy image is gated by the org.artex.egress.chain label. The
+	// panel must not send a chain to a runner that does not report it.
+	EgressChain bool `json:"egress_chain,omitempty"`
 
 	OK      bool     `json:"ok"`
 	Docker  bool     `json:"docker"`

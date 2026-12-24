@@ -61,6 +61,8 @@ type Server struct {
 	ctx           context.Context
 
 	proxyChecks sync.Map // ids of the proxy pool entries being checked
+	// egressChecks holds the ids of egress chains with an in-flight self-check.
+	egressChecks sync.Map
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
@@ -435,6 +437,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.startDNSLogWatcher()
 	s.wireTargetDecisions()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
+	s.startEgressChainHealthLoop()
 	return s
 }
 
@@ -1132,6 +1135,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/tasks/{id}", perm.Authenticated, s.getTask)
 	s.handle(mux, "GET /api/tasks/{id}/outcome", perm.Authenticated, s.taskOutcome)
 	s.handle(mux, "GET /api/tasks/{id}/egress", perm.Authenticated, s.taskEgress)
+	s.handle(mux, "PUT /api/tasks/{id}/egress-chain", perm.Authenticated, s.taskEgressChainSet)
 	s.handle(mux, "GET /api/tasks/{id}/jepa", perm.Authenticated, s.taskJepa)
 	s.handle(mux, "GET /api/jepa/status", perm.Authenticated, s.jepaStatus)
 	s.handle(mux, "GET /api/tasks/{id}/lessons", perm.Authenticated, s.taskLessons)
@@ -1426,6 +1430,13 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "DELETE /api/proxy-pool/{id}", perm.Authenticated, s.proxyPoolDelete)
 	s.handle(mux, "POST /api/proxy-pool/{id}/activate", perm.Authenticated, s.proxyPoolActivate)
 	s.handle(mux, "POST /api/proxy-pool/{id}/check", perm.Authenticated, s.proxyPoolCheck)
+	s.handle(mux, "GET /api/egress/chains", perm.Authenticated, s.egressChainList)
+	s.handle(mux, "POST /api/egress/chains", perm.Authenticated, s.egressChainCreate)
+	s.handle(mux, "PUT /api/egress/chains/{id}", perm.Authenticated, s.egressChainUpdate)
+	s.handle(mux, "DELETE /api/egress/chains/{id}", perm.Authenticated, s.egressChainDelete)
+	s.handle(mux, "POST /api/egress/chains/{id}/activate", perm.Authenticated, s.egressChainActivate)
+	s.handle(mux, "POST /api/egress/chains/{id}/check", perm.Authenticated, s.egressChainCheck)
+	s.handle(mux, "GET /api/egress/health", perm.Authenticated, s.egressHealth)
 
 	// capture-proxy constrained Go tampering hooks (P4.2, operator-only, opt-in via ARTEX_TAMPER_HOOKS_ENABLED)
 	s.handle(mux, "GET /api/traffic/hooks", perm.Authenticated, s.tamperListHooks)

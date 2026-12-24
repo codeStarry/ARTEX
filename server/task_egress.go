@@ -41,6 +41,19 @@ type taskEgressResponse struct {
 	AuditMTime       string                   `json:"audit_mtime"`
 	Entries          []sandbox.EgressLogEntry `json:"entries"`
 	EntriesTruncated bool                     `json:"entries_truncated"`
+	EgressChain      *taskEgressChainView     `json:"egress_chain,omitempty"`
+}
+
+// taskEgressChainView is the chain summary shown beside a task's allowlist.
+type taskEgressChainView struct {
+	ID             int64      `json:"id"`
+	Name           string     `json:"name"`
+	Inherited      bool       `json:"inherited"`
+	Health         string     `json:"health"`
+	ResolveMode    string     `json:"resolve_mode"`
+	LastExitIP     *string    `json:"last_exit_ip"`
+	LastCheckAt    *time.Time `json:"last_check_at"`
+	RequireHealthy bool       `json:"require_healthy"`
 }
 
 // GET /api/tasks/{id}/egress exposes why a task's sandbox traffic was blocked:
@@ -78,6 +91,15 @@ func (s *Server) taskEgress(w http.ResponseWriter, r *http.Request) {
 		resp.CIDRs = info.ScopeCIDRs
 	}
 	resp.AllowRuleCount = countTaskAllowRules(pg, tid)
+	if pg != nil {
+		if rec, explicit, err := pg.ResolveTaskEgressChain(tid); err == nil && rec != nil {
+			resp.EgressChain = &taskEgressChainView{
+				ID: rec.ID, Name: rec.Name, Inherited: !explicit, Health: egressChainHealth(*rec),
+				ResolveMode: rec.ResolveMode, LastExitIP: rec.LastExitIP, LastCheckAt: rec.LastCheckAt,
+				RequireHealthy: rec.RequireHealthy,
+			}
+		}
+	}
 	resp.AuditWritten, resp.AuditSize, resp.AuditMTime, resp.Entries, resp.EntriesTruncated = tailEgressLog(s.m.dir, strconv.FormatInt(tid, 10))
 	writeJSON(w, 200, resp)
 }

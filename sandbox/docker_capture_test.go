@@ -36,6 +36,9 @@ type captureDocker struct {
 	workerID        int
 	noCaptureSubnet bool
 	openCaptureNet  bool
+	imageLabels     map[string]string
+	chainNet        bool
+	gateways        [][]string
 }
 
 type captureWorker struct {
@@ -54,6 +57,9 @@ func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !f.noCaptureSubnet {
 			nets = append(nets, map[string]any{"Name": DefaultCaptureNet, "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.31.7.0/24", "Gateway": "172.31.7.1"}}}})
 		}
+		if f.chainNet {
+			nets = append(nets, map[string]any{"Name": DefaultChainNet, "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.32.9.0/24", "Gateway": "172.32.9.1"}}}})
+		}
 		_ = json.NewEncoder(w).Encode(nets)
 	case r.Method == http.MethodGet && p == "/networks/"+DefaultCaptureNet:
 		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": !f.openCaptureNet, "Labels": map[string]string{}})
@@ -67,8 +73,12 @@ func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"Internal": true,
 			"Driver":   "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: strings.TrimPrefix(p, "/networks/artex-task-")},
 		})
+	case r.Method == http.MethodGet && p == "/networks/"+DefaultChainNet:
+		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.32.9.0/24", "Gateway": "172.32.9.1"}}}, "Labels": map[string]string{}})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": false, "Labels": map[string]string{}})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/images/") && strings.HasSuffix(p, "/json"):
+		_ = json.NewEncoder(w).Encode(map[string]any{"Config": map[string]any{"Labels": f.imageLabels}})
 	case r.Method == http.MethodPost && p == "/containers/create":
 		var spec struct {
 			Env        []string
@@ -85,6 +95,11 @@ func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.workers = append(f.workers, captureWorker{Binds: spec.HostConfig.Binds, Labels: spec.Labels, ExtraHosts: spec.HostConfig.ExtraHosts})
 			f.workerID++
 			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "worker-" + string(rune('0'+f.workerID))})
+			return
+		}
+		if strings.HasPrefix(r.URL.Query().Get("name"), "artex-chain-gw-") {
+			f.gateways = append(f.gateways, spec.Env)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "gateway-1"})
 			return
 		}
 		f.proxies = append(f.proxies, spec.Env)

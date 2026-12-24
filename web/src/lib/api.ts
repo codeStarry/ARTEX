@@ -91,6 +91,8 @@ import type {
   PromptVar,
   PromptVersion,
   ProxyPoolEntry,
+  EgressChain,
+  EgressChainInput,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -331,6 +333,16 @@ export type TaskEgressView = {
   audit_mtime: string;
   entries: TaskEgressEntry[] | null;
   entries_truncated: boolean;
+  egress_chain?: {
+    id: number;
+    name: string;
+    inherited: boolean;
+    health: "unknown" | "healthy" | "unhealthy" | "disabled";
+    resolve_mode: "local" | "remote";
+    last_exit_ip: string | null;
+    last_check_at: string | null;
+    require_healthy: boolean;
+  } | null;
 };
 
 // World model (jepa) view of a task: the panel-wide service status plus this task's counters,
@@ -1272,6 +1284,18 @@ export const api = {
   proxyPoolActivate: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/activate`),
   // Checks the stored entry (never an address from the request) and stores the result on it.
   proxyPoolCheck: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/check`),
+
+  // ---- Egress chains: ordered SOCKS5/HTTP/Tor hops for target traffic ----
+  // Hop credentials are write-only and come back masked; a masked value on update keeps the stored one.
+  egressChains: (signal?: AbortSignal) =>
+    http<{ chains: EgressChain[]; default_id: number | null }>(`/egress/chains`, { signal }).then((r) => arr(r.chains)),
+  egressChainCreate: (body: EgressChainInput) => post<EgressChain>(`/egress/chains`, body),
+  egressChainUpdate: (id: number, body: EgressChainInput) => put<EgressChain>(`/egress/chains/${id}`, body),
+  egressChainDelete: (id: number) => del<{ deleted: boolean }>(`/egress/chains/${id}`),
+  egressChainActivate: (id: number) => post<EgressChain>(`/egress/chains/${id}/activate`),
+  egressChainCheck: (id: number) => post<EgressChain>(`/egress/chains/${id}/check`),
+  taskEgressChainSet: (taskId: string, chainId: number | null) =>
+    put<{ task_id: string; chain_id: number | null }>(`/tasks/${taskId}/egress-chain`, { chain_id: chainId }),
 
   // ---- Vulnerability IM push ----
   // Channels are multi-instance resources (several bots of the same kind, each with its own

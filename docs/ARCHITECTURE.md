@@ -68,6 +68,11 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
    This is decided per check, never stored on the pin: a connection the platform opens
    itself (`PinnedDialer`: the target fingerprint, asset enrichment, an http tool without
    a proxy) always goes to the addresses it compared, whatever proxy is set.
+   When the task has an egress chain (`docs/SANDBOX.md#egress-chain-optional`), these
+   panel dials and the task egress proxy go through `sandbox.EgressPolicy.DialTarget`
+   instead of a direct dial: `remote` resolution hands the name to the chain (so the
+   dial-time address pin does not apply and the UI says so), `local` still pins the
+   address first. Failed hops return `chain_error`; there is no direct fallback.
 7. **Findings.** `addFinding` (`agent/tools.go`) records severity, class, confidence and
    asset references; `db/findings.go` dedups and keeps the status workflow. Evidence is
    linked to captured traffic (`traffic/evidence.go`, `db/finding_traffic.go`).

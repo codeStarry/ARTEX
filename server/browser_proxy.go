@@ -113,6 +113,7 @@ func (m *Manager) browserTaskPinDial(taskID string) traffic.PinDial {
 			return nil, fmt.Errorf("browser egress denied: task %s not found", taskID)
 		}
 		var pinnedIPs []netip.Addr
+		var chainPolicy *sandbox.EgressPolicy
 		if agent.SandboxRequired() {
 			info, err := taskSandboxRunInfoChecked(m.pg, m.dir, taskID)
 			if err != nil {
@@ -120,6 +121,20 @@ func (m *Manager) browserTaskPinDial(taskID string) traffic.PinDial {
 			}
 			sbCtx := agent.WithSandboxRunInfo(ctx, info)
 			pol := agent.SandboxEgressPolicy(sbCtx)
+			chainPolicy = pol
+			if pol.Chain != nil && pol.Chain.ResolveMode == sandbox.EgressResolveRemote {
+				// Remote-resolution chain: the exit resolves the target name, so
+				// the guard checks domain/literal rules only and the browser
+				// connection itself is opened by the chain.
+				if err := pol.CheckHostWithoutResolve(sbCtx, host); err != nil {
+					return nil, fmt.Errorf("browser egress denied: %w", err)
+				}
+				conn, _, err := pol.DialTarget(ctx, host, port, "browser")
+				if err != nil {
+					return nil, fmt.Errorf("browser egress denied: %w", err)
+				}
+				return conn, nil
+			}
 			pinnedIP, err := pol.Check(sbCtx, host, port, "browser")
 			if err != nil {
 				return nil, fmt.Errorf("browser egress denied: %w", err)
@@ -159,7 +174,15 @@ func (m *Manager) browserTaskPinDial(taskID string) traffic.PinDial {
 					continue
 				}
 				tried[candidate] = true
-				conn, err := open(dctx, network, net.JoinHostPort(candidate.String(), portStr))
+				var conn net.Conn
+				var err error
+				if chainPolicy != nil && chainPolicy.Chain != nil {
+					// Local-resolution chain: the pinned address goes through the
+					// chain instead of the direct open function.
+					conn, _, err = chainPolicy.DialTarget(dctx, candidate.String(), port, "browser")
+				} else {
+					conn, err = open(dctx, network, net.JoinHostPort(candidate.String(), portStr))
+				}
 				if err == nil {
 					return conn, nil
 				}

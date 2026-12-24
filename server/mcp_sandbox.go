@@ -126,8 +126,11 @@ func connectTaskMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 func (c *taskMCPClient) Close() error { return nil }
 
 func (c *taskMCPClient) request(ctx context.Context, req sandbox.MCPRequest) (sandbox.MCPResponse, error) {
-	info, ok := agent.ResolveSandboxRunInfo(ctx)
-	if !ok || info.TaskID != c.taskID {
+	info, err := agent.CurrentSandboxRunInfo(ctx)
+	if err != nil {
+		return sandbox.MCPResponse{}, fmt.Errorf("MCP sandbox policy unavailable: %w", err)
+	}
+	if info.TaskID != c.taskID {
 		return sandbox.MCPResponse{}, fmt.Errorf("MCP client cannot cross task boundary")
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.timeout)*time.Millisecond)
@@ -137,6 +140,12 @@ func (c *taskMCPClient) request(ctx context.Context, req sandbox.MCPRequest) (sa
 	}
 	req.Server, req.TimeoutMS = c.name, c.timeout
 	req.ScopeDomains, req.ScopeCIDRs, req.DenyRules = info.ScopeDomains, info.ScopeCIDRs, info.DenyRules
+	req.Egress = info.Egress
+	if info.Egress != nil && info.Egress.Chain != nil && c.executor != nil {
+		if err := agent.CheckRunnerEgressChain(ctx, c.executor); err != nil {
+			return sandbox.MCPResponse{}, err
+		}
+	}
 	if c.executor != nil {
 		req.Capture = c.executor.CaptureState()
 	}
