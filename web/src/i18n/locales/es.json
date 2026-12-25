@@ -3113,5 +3113,8 @@
   "Delete this egress chain?": "Delete this egress chain?",
   "inherited": "inherited",
   "task override": "task override",
-  "Configure egress chain": "Configure egress chain"
+  "Configure egress chain": "Configure egress chain",
+  "tor (experimental)": "tor (experimental)",
+  "Route target traffic through ordered SOCKS5 or HTTP CONNECT hops (Tor is experimental). A configured chain never falls back to a direct connection.": "Route target traffic through ordered SOCKS5 or HTTP CONNECT hops (Tor is experimental). A configured chain never falls back to a direct connection.",
+  "Tor hops are experimental: they require an operator-managed Tor SOCKS service (compose tor profile) and do not block the core SOCKS5/HTTP egress chain release.": "Tor hops are experimental: they require an operator-managed Tor SOCKS service (compose tor profile) and do not block the core SOCKS5/HTTP egress chain release."
 }

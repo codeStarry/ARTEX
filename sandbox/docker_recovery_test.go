@@ -92,3 +92,54 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 		t.Fatalf("Exec after recovery = %+v, %v", res, err)
 	}
 }
+
+// A chain gateway left by a previous runner process is removed during Recover
+// and its tracked ID is cleared, so no gateway survives with an unknown chain.
+func TestDockerRecoverRemovesChainGateway(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
+	labels := map[string]string{
+		LabelManagedBy: ManagedByRunner,
+		LabelTask:      "t1",
+		LabelComponent: ComponentChainGateway,
+	}
+	var gatewayRemoved atomic.Bool
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /containers/json":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"Id": "old-gateway", "Labels": labels, "State": "running"},
+			})
+		case "DELETE /containers/old-gateway":
+			gatewayRemoved.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /networks":
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fake.Close)
+	transport := b.http.Transport.(*http.Transport)
+	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", fake.Listener.Addr().String())
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	if _, err := b.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if !gatewayRemoved.Load() {
+		t.Fatal("Recover kept the old chain gateway")
+	}
+	tc := b.tasks["t1"]
+	if tc == nil || tc.gatewayID != "" {
+		t.Fatalf("Recover left gateway tracked: task=%v gatewayID=%q", tc, func() string {
+			if tc == nil {
+				return ""
+			}
+			return tc.gatewayID
+		}())
+	}
+}

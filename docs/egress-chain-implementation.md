@@ -23,7 +23,26 @@ runner `POST /v1/egress/check`、`require_healthy` 新鲜度门控（在任务�
 代理/网关并按 sandbox-failure 路径暂停任务。Tor 容器仍需运维通过 compose 的 `tor` profile
 启动，runner 不会按任务创建 Tor。Kubernetes 后端不支持链路且 fail closed（健康不通告、
 runner 对链路请求返回 409）。`docs/SANDBOX.md`、`README.md`、`docs/ARCHITECTURE.md` 与
-`CHANGELOG.md` 已补充说明。
+`CHANGELOG.md` 已补充说明。任务启动前已增加链路健康 preflight；检查优先通过
+`POST /v1/tasks/{id}/egress/check` 在任务代理容器内执行 `artex-egress-proxy --probe`，
+面板提供 `GET /api/egress/chains/{id}`，配置/激活链路前校验 runner 的链路能力。
+阶段 4 加固已补齐：创建每任务网关前 inspect 镜像并要求 `org.artex.egress.gateway=1`
+（缺失/不可 inspect/非法 JSON 均 fail closed，不创建网关）；`StopEgress`、`Delete`、
+空闲回收、`Recover` 与代理创建失败路径都会清理网关并按 ID/名称重试；Docker 后端在
+`kill_switch=true` 且配置 `ARTEX_ADB_ENDPOINTS` 时明确失败（任务代理无到 ADB 网络的
+路由，避免静默绕过链路），`kill_switch=false` 保留精确 ADB 例外；`chain-net` 的
+端口级限制不由 Docker bridge 网络强制，残余风险见 `docs/SANDBOX.md`（需宿主
+`DOCKER-USER`/iptables 或 Kubernetes NetworkPolicy）。
+
+发布范围（2026-12-25 确定）：
+
+- **核心支持**：Docker 沙箱后端 + SOCKS5 / HTTP CONNECT 出口链路、出口 IP 自检、健康门控与
+  kill switch 网关。
+- **Kubernetes**：明确不支持，fail closed。Kubernetes 后端不声明 `EgressChain`，runner 对
+  链路请求返回 409，面板拒绝下发；不允许静默回退直连。
+- **Tor**：可选实验特性。`tor` hop、`Dockerfile.tor` 与 compose `tor` profile 保留，但 Tor
+  服务由运维自行部署（runner 不按任务创建），端到端验证不阻塞核心发布。
+
 基线：`f7051756`（2026-12-24）。该基线上最新迁移为 `0050_magpie_local_gateway.sql`。
 
 相关文档：
@@ -416,6 +435,13 @@ type ExecRequest struct {
   配置），或把外部 hop 放在前一跳可达的位置；不要假设远程 hop 能访问本地 Tor 容器。
 - iptables/NetworkPolicy 只允许任务代理访问网关/Tor 监听端口，网关可访问互联网。网关/任务
   容器不要使用 `network_mode: host`。
+
+Docker 后端当前只在可行范围内加固：网关镜像能力标签门禁、内部 `chain-net`、不发布宿主
+端口、任务代理 never-list 包含 `chain-net` 子网与桥网关、任务代理只配置网关 HTTP 端口
+作为单跳，并在 `kill_switch=true` + `ARTEX_ADB_ENDPOINTS` 时 fail closed。Docker bridge
+网络本身不提供容器间端口级 ACL；任务代理容器仍可在网络层访问 `chain-net` 上其他容器的
+监听端口。严格限制代理只能访问网关/Tor 监听端口需要宿主 `DOCKER-USER`/iptables（或
+Kubernetes NetworkPolicy），不能仅靠 runner 代码声明已强制。
 
 Kubernetes 后端（[sandbox/kube.go](../sandbox/kube.go)）：用 NetworkPolicy 镜像同样的 env/
 网络拆分，限制 pod 只能出站到网关服务；如果 Docker 先交付，Kubernetes 支持必须标为单独

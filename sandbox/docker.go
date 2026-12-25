@@ -359,26 +359,50 @@ func (b *DockerBackend) StopEgress(ctx context.Context, taskID string) error {
 		return fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, taskID)
 	}
 	tc.retireProxyAddr()
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
 	var errs []error
-	if err := b.removeContainer(ctx, tc.proxyID); err != nil {
+	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
 		errs = append(errs, err)
 	} else {
 		tc.proxyID = ""
 		tc.scopeHash = ""
 	}
-	if err := b.removeContainer(ctx, tc.gatewayID); err != nil {
-		errs = append(errs, err)
-	} else {
-		tc.gatewayID = ""
-	}
 	// Remove leftovers by name as well (untracked or partially created).
-	if err := b.removeContainer(ctx, ProxyName(taskID)); err != nil {
+	if err := b.removeContainer(cctx, ProxyName(taskID)); err != nil {
 		errs = append(errs, err)
 	}
-	if err := b.removeContainer(ctx, ChainGatewayName(taskID)); err != nil {
+	if err := b.removeTaskChainGateway(cctx, tc); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// inspectImageLabels reads the image config labels from Docker. A transport
+// failure is reported as ErrDockerUnavailable; every other failure (missing
+// image, non-200, malformed JSON) is explicit so callers fail closed.
+func (b *DockerBackend) inspectImageLabels(ctx context.Context, image, role string) (map[string]string, error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: inspect %s image %q: %v", ErrDockerUnavailable, role, image, err)
+	}
+	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s image %q cannot be inspected (HTTP %d)", role, image, resp.StatusCode)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s image inspect: %w", role, readErr)
+	}
+	var ins struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(raw, &ins); err != nil {
+		return nil, fmt.Errorf("%s image inspect returned invalid JSON", role)
+	}
+	return ins.Config.Labels, nil
 }
 
 // requireProxyImageEgressChain refuses a task proxy whose image does not
@@ -387,30 +411,47 @@ func (b *DockerBackend) StopEgress(ctx context.Context, taskID string) error {
 // than a compatibility warning. The label lives on the image, not on the
 // container, and is checked before any proxy with a chain is created.
 func (b *DockerBackend) requireProxyImageEgressChain(ctx context.Context) error {
-	resp, err := b.dockerDo(ctx, http.MethodGet, "/images/"+url.PathEscape(b.cfg.ProxyImage)+"/json", nil)
+	labels, err := b.inspectImageLabels(ctx, b.cfg.ProxyImage, "egress-proxy")
 	if err != nil {
-		return fmt.Errorf("%w: inspect egress-proxy image %q: %v", ErrDockerUnavailable, b.cfg.ProxyImage, err)
+		return fmt.Errorf("%w; egress chains require an image labelled %s=1", err, LabelEgressChainCapability)
 	}
-	defer resp.Body.Close()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("egress-proxy image %q cannot be inspected (HTTP %d); egress chains require an image labelled %s=1", b.cfg.ProxyImage, resp.StatusCode, LabelEgressChainCapability)
-	}
-	if readErr != nil {
-		return fmt.Errorf("read egress-proxy image inspect: %w", readErr)
-	}
-	var ins struct {
-		Config struct {
-			Labels map[string]string `json:"Labels"`
-		} `json:"Config"`
-	}
-	if err := json.Unmarshal(raw, &ins); err != nil {
-		return errors.New("egress-proxy image inspect returned invalid JSON")
-	}
-	if ins.Config.Labels[LabelEgressChainCapability] != "1" {
+	if labels[LabelEgressChainCapability] != "1" {
 		return fmt.Errorf("egress-proxy image %q does not advertise %s=1; an older image would ignore %s and dial directly — rebuild the proxy image", b.cfg.ProxyImage, LabelEgressChainCapability, EnvEgressChain)
 	}
 	return nil
+}
+
+// requireGatewayImageEgressChain refuses a chain-gateway image that does not
+// advertise gateway support. Missing or uninspectable images fail closed and
+// no gateway container is created: the gateway is the only container with an
+// internet route in kill-switch mode, so an unknown image must never run.
+func (b *DockerBackend) requireGatewayImageEgressChain(ctx context.Context) error {
+	labels, err := b.inspectImageLabels(ctx, b.cfg.GatewayImage, "egress-gateway")
+	if err != nil {
+		return fmt.Errorf("%w; kill-switch egress gateways require an image labelled %s=1 (gateway not created)", err, LabelEgressGatewayCapability)
+	}
+	if labels[LabelEgressGatewayCapability] != "1" {
+		return fmt.Errorf("egress-gateway image %q does not advertise %s=1; refusing to create a task chain gateway (fail closed: the gateway must carry the egress chain and has no direct fallback)", b.cfg.GatewayImage, LabelEgressGatewayCapability)
+	}
+	return nil
+}
+
+// removeTaskChainGateway removes the tracked per-task gateway and any stale
+// container holding its name. A failed removal keeps tc.gatewayID so Delete,
+// StopEgress or the next reconciliation can retry it.
+func (b *DockerBackend) removeTaskChainGateway(ctx context.Context, tc *taskContainers) error {
+	var errs []error
+	if tc.gatewayID != "" {
+		if err := b.removeContainer(ctx, tc.gatewayID); err != nil {
+			errs = append(errs, err)
+		} else {
+			tc.gatewayID = ""
+		}
+	}
+	if err := b.removeContainer(ctx, ChainGatewayName(tc.taskID)); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // ensureTaskChainGateway creates the task's chain gateway container, the only
@@ -420,19 +461,26 @@ func (b *DockerBackend) requireProxyImageEgressChain(ctx context.Context) error 
 // keep carrying traffic after a configuration change.
 func (b *DockerBackend) ensureTaskChainGateway(ctx context.Context, tc *taskContainers, chainEnv, checkEnv string) error {
 	gatewayName := ChainGatewayName(tc.taskID)
-	if tc.gatewayID != "" {
-		if err := b.removeContainer(ctx, tc.gatewayID); err != nil {
-			return fmt.Errorf("remove previous chain gateway: %w", err)
+	// Inspect the image before touching or creating any gateway. A missing or
+	// uninspectable capability label fails closed and is never replaced by an
+	// unlabelled image.
+	if err := b.requireGatewayImageEgressChain(ctx); err != nil {
+		if cleanupErr := b.removeTaskChainGateway(ctx, tc); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("remove previous chain gateway: %w", cleanupErr))
 		}
-		tc.gatewayID = ""
+		return err
 	}
-	if err := b.removeContainer(ctx, gatewayName); err != nil {
-		return fmt.Errorf("remove stale chain gateway: %w", err)
+	if err := b.removeTaskChainGateway(ctx, tc); err != nil {
+		return fmt.Errorf("remove previous chain gateway: %w", err)
 	}
 	env := []string{EnvEgressChain + "=" + chainEnv}
 	if checkEnv != "" {
 		env = append(env, EnvEgressCheck+"="+checkEnv)
 	}
+	// Docker bridge networks have no per-port ACL between containers on the
+	// internal chain network. The managed gateway exposes only its documented
+	// listeners and no host ports; strict proxy->gateway/Tor destination-port
+	// filtering requires host DOCKER-USER/iptables rules (see docs/SANDBOX.md).
 	spec := map[string]any{
 		"Image": b.cfg.GatewayImage,
 		"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
@@ -461,16 +509,25 @@ func (b *DockerBackend) ensureTaskChainGateway(ctx context.Context, tc *taskCont
 	if err != nil {
 		return err
 	}
+	// Track the gateway from the moment it exists so a later failure in this
+	// function or in the proxy creation cleans it up and Delete can retry it.
+	tc.gatewayID = pid
 	if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
-		b.removeContainer(ctx, pid)
-		return err
+		return b.failTaskChainGateway(ctx, tc, fmt.Errorf("attach chain gateway to %s: %w", b.cfg.EgressNet, err))
 	}
 	if err := b.startContainer(ctx, pid); err != nil {
-		b.removeContainer(ctx, pid)
-		return err
+		return b.failTaskChainGateway(ctx, tc, fmt.Errorf("start chain gateway: %w", err))
 	}
-	tc.gatewayID = pid
 	return nil
+}
+
+// failTaskChainGateway removes a gateway created by a failed setup attempt and
+// returns cause, keeping the tracked ID if removal itself failed.
+func (b *DockerBackend) failTaskChainGateway(ctx context.Context, tc *taskContainers, cause error) error {
+	if err := b.removeTaskChainGateway(ctx, tc); err != nil {
+		return errors.Join(cause, fmt.Errorf("remove failed chain gateway: %w", err))
+	}
+	return cause
 }
 
 // dockerExecStart starts an exec on a dedicated, never pooled connection.
@@ -639,7 +696,10 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return 0, err
 	}
-	var proxies []string
+	type recoveredStale struct {
+		taskID, component, id string
+	}
+	var stale []recoveredStale
 	b.mu.Lock()
 	for _, c := range list {
 		if c.Labels[LabelManagedBy] != ManagedByRunner {
@@ -667,12 +727,12 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			// may have changed them: remove it. ensureTask starts a new one at
 			// the task's next command. It stays tracked in case removal fails.
 			tc.proxyID = c.ID
-			proxies = append(proxies, c.ID)
+			stale = append(stale, recoveredStale{taskID: tid, component: ComponentProxy, id: c.ID})
 		case ComponentChainGateway:
 			// Like the proxy, its chain configuration is not known here:
 			// remove it and let ensureTask recreate it from the request.
 			tc.gatewayID = c.ID
-			proxies = append(proxies, c.ID)
+			stale = append(stale, recoveredStale{taskID: tid, component: ComponentChainGateway, id: c.ID})
 		case componentMCP:
 			name := c.Labels[labelMCPName]
 			if mcpNameRE.MatchString(name) {
@@ -685,10 +745,25 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	}
 	n := len(b.tasks)
 	b.mu.Unlock()
-	for _, id := range proxies {
-		if err := b.removeContainer(ctx, id); err != nil {
+	for _, rc := range stale {
+		if err := b.removeContainer(ctx, rc.id); err != nil {
 			log.Printf("[runner] recover: %v", err)
+			continue
 		}
+		b.mu.Lock()
+		if cur := b.tasks[rc.taskID]; cur != nil {
+			switch rc.component {
+			case ComponentProxy:
+				if cur.proxyID == rc.id {
+					cur.proxyID = ""
+				}
+			case ComponentChainGateway:
+				if cur.gatewayID == rc.id {
+					cur.gatewayID = ""
+				}
+			}
+		}
+		b.mu.Unlock()
 	}
 	// A failed delete can leave just the network. Keep its immutable ID so
 	// cleanup cannot remove a network that later takes the same name.
@@ -1868,6 +1943,14 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 	}
 	fullChainEnv := chainEnv
 	gatewayMode := tc.egress != nil && tc.egress.Chain != nil && tc.egress.Chain.KillSwitch
+	if gatewayMode && len(b.cfg.ADBAllowEndpoints) > 0 {
+		// The kill-switch proxy joins only the internal task and chain
+		// networks. It has no route to the host/LAN where the exact ADB
+		// endpoint lives, so the platform exception cannot be honoured without
+		// either leaking egress or silently bypassing the chain. Fail closed
+		// explicitly instead.
+		return nil, fmt.Errorf("%w: task %s cannot use kill_switch egress gateway mode while ADB endpoints are configured: the task proxy has no route to the ADB network (use kill_switch=false or remove ARTEX_ADB_ENDPOINTS)", ErrBadRequest, taskID)
+	}
 	if gatewayMode {
 		// Hard kill switch: the task proxy is on the internal chain network
 		// only and reaches the gateway as its single hop. The gateway carries
@@ -1999,8 +2082,23 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 		b.removeContainer(ctx, proxyName)
 		tc.proxyID = ""
 		tc.proxyExtraHosts = ""
+		// The old proxy is gone, so any old gateway must go too: a failure
+		// before a replacement gateway is ready must not leave a gateway
+		// carrying an old chain.
+		if tc.gatewayID != "" {
+			if err := b.removeTaskChainGateway(ctx, tc); err != nil {
+				return nil, err
+			}
+		}
 		if tc.capture {
 			if err := b.ensureNetwork(ctx, b.cfg.CaptureNet, true, ""); err != nil {
+				return nil, err
+			}
+		}
+		// Check the proxy image before creating a gateway, so a missing proxy
+		// capability cannot leave an orphan gateway behind.
+		if chainEnv != "" {
+			if err := b.requireProxyImageEgressChain(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -2008,15 +2106,19 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 			if err := b.ensureTaskChainGateway(ctx, tc, fullChainEnv, checkEnv); err != nil {
 				return nil, err
 			}
-		} else if tc.gatewayID != "" {
-			if err := b.removeContainer(ctx, tc.gatewayID); err != nil {
-				return nil, err
+		}
+		failProxyAttempt := func(cause error) error {
+			if !gatewayMode {
+				return cause
 			}
-			tc.gatewayID = ""
+			if gerr := b.removeTaskChainGateway(ctx, tc); gerr != nil {
+				return errors.Join(cause, fmt.Errorf("remove task chain gateway after proxy failure: %w", gerr))
+			}
+			return cause
 		}
 		never, err := b.proxyNeverList(ctx, netName, tc.capture)
 		if err != nil {
-			return nil, err
+			return nil, failProxyAttempt(err)
 		}
 		denyJSON := "[]"
 		if len(denyRules) > 0 {
@@ -2039,10 +2141,6 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 		}
 		if chainEnv != "" {
 			proxyEnv = append(proxyEnv, EnvEgressChain+"="+chainEnv)
-			// An old image would ignore ARTEX_EGRESS_CHAIN and dial directly.
-			if err := b.requireProxyImageEgressChain(ctx); err != nil {
-				return nil, err
-			}
 		}
 		if checkEnv != "" {
 			proxyEnv = append(proxyEnv, EnvEgressCheck+"="+checkEnv)
@@ -2096,7 +2194,7 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 		}
 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
 		if err != nil {
-			return nil, err
+			return nil, failProxyAttempt(err)
 		}
 		// Kill-switch mode gives the task proxy no egress network: it can
 		// reach only the internal chain network, where the gateway is. A
@@ -2107,18 +2205,18 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmittedEgress(ctx context.Context
 		}
 		if err := b.connectNetwork(ctx, connectNet, pid); err != nil {
 			b.removeContainer(ctx, pid)
-			return nil, err
+			return nil, failProxyAttempt(err)
 		}
 		if tc.capture {
 			// The recording proxy is on the capture network only.
 			if err := b.connectNetwork(ctx, b.cfg.CaptureNet, pid); err != nil {
 				b.removeContainer(ctx, pid)
-				return nil, err
+				return nil, failProxyAttempt(err)
 			}
 		}
 		if err := b.startContainer(ctx, pid); err != nil {
 			b.removeContainer(ctx, pid)
-			return nil, err
+			return nil, failProxyAttempt(err)
 		}
 		tc.proxyID = pid
 		tc.setProxyAddr(b.containerAddr(ctx, pid, netName))
@@ -3164,14 +3262,10 @@ func (b *DockerBackend) deleteTask(ctx context.Context, taskID, generation strin
 	} else {
 		tc.proxyID = ""
 	}
-	if err := b.removeContainer(cctx, tc.gatewayID); err != nil {
-		errs = append(errs, err)
-	} else {
-		tc.gatewayID = ""
-	}
-	// A gateway created before the ID was tracked (or after a partial create)
-	// is removed by name as well.
-	if err := b.removeContainer(cctx, ChainGatewayName(taskID)); err != nil {
+	// Tracked gateways and any gateway left by a partial create are removed,
+	// by ID and by name, so Delete never unpublishes a task whose gateway
+	// still runs.
+	if err := b.removeTaskChainGateway(cctx, tc); err != nil {
 		errs = append(errs, err)
 	}
 	if err := b.removeNetwork(cctx, tc.netName); err != nil {
@@ -3238,4 +3332,83 @@ func demuxDockerStream(r io.Reader, maxBytes int) (stdout, stderr string, trunca
 		}
 	}
 	return outBuf.String(), errBuf.String(), truncated, nil
+}
+
+// CheckTaskEgress runs the exit-IP self-check inside the task's egress proxy
+// container. The probe reads the same ARTEX_EGRESS_CHAIN/ARTEX_EGRESS_CHECK
+// environment the proxy started with, so it exercises the exact network path
+// (including a kill-switch gateway) and never runs from the runner host.
+func (b *DockerBackend) CheckTaskEgress(ctx context.Context, taskID string) (ChainCheckResult, error) {
+	b.mu.Lock()
+	tc := b.tasks[taskID]
+	b.mu.Unlock()
+	if tc == nil {
+		return ChainCheckResult{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+	}
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	if tc.proxyID == "" {
+		return ChainCheckResult{}, fmt.Errorf("%w: task %s has no egress proxy", ErrNotFound, taskID)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	createResp, err := b.dockerDo(cctx, http.MethodPost, "/containers/"+url.PathEscape(tc.proxyID)+"/exec", map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          false,
+		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"Cmd":          []string{"/usr/local/bin/artex-egress-proxy", "--probe"},
+	})
+	if err != nil {
+		return ChainCheckResult{}, fmt.Errorf("create egress probe exec: %w", err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode >= 300 {
+		return ChainCheckResult{}, fmt.Errorf("create egress probe exec: HTTP %d", createResp.StatusCode)
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil || created.ID == "" {
+		return ChainCheckResult{}, errors.New("create egress probe exec: invalid response")
+	}
+	startResp, err := b.dockerDo(cctx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
+		"Detach": false,
+		"Tty":    false,
+	})
+	if err != nil {
+		return ChainCheckResult{}, fmt.Errorf("start egress probe exec: %w", err)
+	}
+	defer startResp.Body.Close()
+	if startResp.StatusCode >= 300 {
+		return ChainCheckResult{}, fmt.Errorf("start egress probe exec: HTTP %d", startResp.StatusCode)
+	}
+	stdout, stderr, _, err := demuxDockerStream(startResp.Body, 8192)
+	if err != nil {
+		return ChainCheckResult{}, fmt.Errorf("read egress probe stream: %w", err)
+	}
+	// The probe prints one JSON line. Error text is already sanitized by the
+	// probe (no credentials); a non-zero exit still carries the JSON we need.
+	var res ChainCheckResult
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var candidate ChainCheckResult
+		if json.Unmarshal([]byte(line), &candidate) == nil {
+			res = candidate
+		}
+	}
+	if res.CheckedAt.IsZero() && res.Error == "" && !res.OK {
+		detail := strings.TrimSpace(stderr)
+		if len(detail) > 300 {
+			detail = detail[:300]
+		}
+		if detail != "" {
+			return ChainCheckResult{}, fmt.Errorf("egress probe produced no result: %s", detail)
+		}
+		return ChainCheckResult{}, errors.New("egress probe produced no result")
+	}
+	return res, nil
 }

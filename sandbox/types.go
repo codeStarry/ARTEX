@@ -83,6 +83,11 @@ const (
 	// ImageCapabilityEgressChain is the egress-proxy image label that marks
 	// support for ARTEX_EGRESS_CHAIN.
 	LabelEgressChainCapability = "org.artex.egress.chain"
+	// LabelEgressGatewayCapability is the chain-gateway image label the runner
+	// requires before creating a per-task kill-switch gateway. The gateway
+	// carries the configured chain with no direct fallback, so an image that
+	// does not advertise it is refused instead of being started.
+	LabelEgressGatewayCapability = "org.artex.egress.gateway"
 	// DefaultCaptureDirectPort is the egress proxy's direct leg: the recording
 	// proxy sends a chained connection back here, and it is checked, pinned
 	// and dialled like any other connection of the proxy.

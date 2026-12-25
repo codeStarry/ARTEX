@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func decodeEgressChainDTO(t *testing.T, body []byte) egressChainDTO {
@@ -53,6 +57,9 @@ func TestEgressChainAPIRoundTripMasksCredentials(t *testing.T) {
 	}
 	if list := request("GET", "/api/egress/chains", ""); list.Code != 200 || strings.Contains(list.Body.String(), secret) {
 		t.Fatalf("list: HTTP %d or leaked credential", list.Code)
+	}
+	if one := request("GET", "/api/egress/chains/"+strconv.FormatInt(dto.ID, 10), ""); one.Code != 200 || strings.Contains(one.Body.String(), secret) {
+		t.Fatalf("get one: HTTP %d or leaked credential: %s", one.Code, one.Body.String())
 	}
 
 	// Echoing the masked credential back keeps the stored one.
@@ -108,5 +115,51 @@ func TestEgressChainAPIRoundTripMasksCredentials(t *testing.T) {
 	}
 	if resp := request("DELETE", path, ""); resp.Code != 200 {
 		t.Fatalf("delete: HTTP %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+// An unhealthy chain tears down the task's egress (proxy and gateway) and
+// pauses the task through the sandbox-failure path instead of leaving the old
+// route in place.
+func TestUnhealthyEgressChainStopsEgressAndPausesTask(t *testing.T) {
+	m, s, task := newSandboxPauseTestTask(t)
+	pg := m.pg
+	rec, err := pg.CreateEgressChain(context.Background(), db.EgressChainInput{
+		Name:                 "t-ecapi-health-" + task.ID,
+		Hops:                 []sandbox.EgressChainHop{{Type: sandbox.EgressHopSOCKS5, Addr: "127.0.0.1:1"}},
+		ResolveMode:          sandbox.EgressResolveRemote,
+		CheckURLs:            []string{"https://check.example/ip"},
+		CheckIntervalSeconds: 60,
+		RequireHealthy:       true,
+		KillSwitch:           true,
+		Enabled:              true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pg.Exec(`DELETE FROM egress_chains WHERE id=$1`, rec.ID) })
+	tid := mustTaskID(t, task.ID)
+	if err := pg.SetTaskEgressChain(tid, &rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	client := &recordingSandboxClient{}
+	s.sandboxMode = sandbox.ModeRequired
+	s.sandboxClient = client
+	s.enforceUnhealthyEgressChain(rec.ID)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stopped := client.stoppedIDs()
+		if slices.Contains(stopped, task.ID) && task.lifecycleSnapshot().Paused && s.engine.IsPaused(task.ID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("health teardown stopped=%v paused=%v enginePaused=%v", stopped, task.lifecycleSnapshot().Paused, s.engine.IsPaused(task.ID))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stored, err := pg.GetTask(tid)
+	if err != nil || stored == nil || !stored.Paused {
+		t.Fatalf("persisted pause after unhealthy chain = %+v, %v", stored, err)
 	}
 }

@@ -201,6 +201,17 @@ func (c *Client) StopEgress(ctx context.Context, taskID string) (StopEgressRespo
 	return out, err
 }
 
+// CheckTaskEgress runs the exit-IP self-check inside the task's egress proxy:
+// POST /v1/tasks/{id}/egress/check.
+func (c *Client) CheckTaskEgress(ctx context.Context, taskID string) (ChainCheckResult, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return ChainCheckResult{}, err
+	}
+	var out ChainCheckResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/egress/check", nil, &out)
+	return out, err
+}
+
 // Exec calls POST /v1/tasks/{id}/exec.
 func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := ValidateTaskID(taskID); err != nil {

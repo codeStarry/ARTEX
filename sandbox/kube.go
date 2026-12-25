@@ -308,6 +308,12 @@ func (b *KubernetesBackend) LandlockMode() string {
 	return b.cfg.Landlock
 }
 
+// EgressChainSupported reports that the Kubernetes backend does not implement
+// egress chains. The runner advertises EgressChain=false and rejects chain
+// requests with 409 instead of silently dialling directly. Docker is the
+// supported backend for the SOCKS5/HTTP egress chain release.
+func (b *KubernetesBackend) EgressChainSupported() bool { return false }
+
 // Namespace returns the namespace task pods are created in.
 func (b *KubernetesBackend) Namespace() string { return b.cfg.Namespace }
 

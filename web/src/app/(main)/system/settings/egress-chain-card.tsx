@@ -178,7 +178,7 @@ export function EgressChainCard() {
           </CardTitle>
           <CardDescription>
             {t(
-              "Route target traffic through ordered SOCKS5, HTTP CONNECT or Tor hops. A configured chain never falls back to a direct connection.",
+              "Route target traffic through ordered SOCKS5 or HTTP CONNECT hops (Tor is experimental). A configured chain never falls back to a direct connection.",
             )}
           </CardDescription>
         </div>
@@ -260,7 +260,7 @@ export function EgressChainCard() {
                     >
                       <option value="socks5">socks5</option>
                       <option value="http">http</option>
-                      <option value="tor">tor</option>
+                      <option value="tor">{t("tor (experimental)")}</option>
                     </select>
                     <Input
                       className="col-span-4"
@@ -295,6 +295,13 @@ export function EgressChainCard() {
                   </div>
                 ))}
               </div>
+              {draft.hops.some((h) => h.type === "tor") ? (
+                <p className="mt-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-2 text-xs">
+                  {t(
+                    "Tor hops are experimental: they require an operator-managed Tor SOCKS service (compose tor profile) and do not block the core SOCKS5/HTTP egress chain release.",
+                  )}
+                </p>
+              ) : null}
               <Button
                 size="sm"
                 variant="outline"

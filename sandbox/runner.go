@@ -61,9 +61,33 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec/{exec_id}/cancel", rs.withAuth(rs.handleCancelExec))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/egress/stop", rs.withAuth(rs.handleStopEgress))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/egress/check", rs.withAuth(rs.handleTaskEgressCheck))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}/idle", rs.withAuth(rs.handleDeleteIdle))
 	return rs, nil
+}
+
+// handleTaskEgressCheck probes the task's own egress proxy container
+// (artex-egress-proxy --probe), so the check runs where the chain is reachable.
+func (rs *RunnerServer) handleTaskEgressCheck(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if err := ValidateTaskID(taskID); err != nil {
+		writeRunnerErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	checker, ok := rs.backend.(interface {
+		CheckTaskEgress(context.Context, string) (ChainCheckResult, error)
+	})
+	if !ok {
+		writeRunnerErr(w, http.StatusConflict, "this runner backend does not support task egress checks")
+		return
+	}
+	res, err := checker.CheckTaskEgress(r.Context(), taskID)
+	if err != nil {
+		rs.writeBackendErr(w, err)
+		return
+	}
+	writeRunnerJSON(w, http.StatusOK, res)
 }
 
 // handleStopEgress removes the task's egress proxy and chain gateway. The

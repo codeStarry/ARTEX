@@ -19,9 +19,11 @@ type recordingSandboxClient struct {
 	mu          sync.Mutex
 	health      sandbox.HealthResponse
 	deleted     []string
+	stopped     []string
 	onDel       func(taskID string)
 	healthCalls int
 	deleteErr   error
+	stopErr     error
 }
 
 func (c *recordingSandboxClient) Health(context.Context) (sandbox.HealthResponse, error) {
@@ -76,6 +78,23 @@ func (c *recordingSandboxClient) deletedIDs() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.deleted...)
+}
+
+func (c *recordingSandboxClient) StopEgress(_ context.Context, taskID string) (sandbox.StopEgressResponse, error) {
+	c.mu.Lock()
+	c.stopped = append(c.stopped, taskID)
+	err := c.stopErr
+	c.mu.Unlock()
+	if err != nil {
+		return sandbox.StopEgressResponse{}, err
+	}
+	return sandbox.StopEgressResponse{Stopped: true}, nil
+}
+
+func (c *recordingSandboxClient) stoppedIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.stopped...)
 }
 
 func newTestTaskHandle(id, status string) *Task {

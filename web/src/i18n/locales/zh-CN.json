@@ -3124,5 +3124,8 @@
   "Delete this egress chain?": "删除此出口链路？",
   "inherited": "继承",
   "task override": "任务覆盖",
-  "Configure egress chain": "配置出口链路"
+  "Configure egress chain": "配置出口链路",
+  "tor (experimental)": "tor（实验特性）",
+  "Route target traffic through ordered SOCKS5 or HTTP CONNECT hops (Tor is experimental). A configured chain never falls back to a direct connection.": "通过有序的 SOCKS5 或 HTTP CONNECT 跳点转发目标流量（Tor 为实验特性）。配置链路后绝不回退到直连。",
+  "Tor hops are experimental: they require an operator-managed Tor SOCKS service (compose tor profile) and do not block the core SOCKS5/HTTP egress chain release.": "Tor 跳点为实验特性：需要运维自行管理的 Tor SOCKS 服务（compose 的 tor profile），不影响 SOCKS5/HTTP 出口链路核心版本的发布。"
 }

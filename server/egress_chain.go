@@ -138,6 +138,46 @@ func (s *Server) egressChainList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"chains": out, "default_id": defaultID})
 }
 
+func (s *Server) egressChainGet(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad egress chain id")
+		return
+	}
+	rec, err := pg.GetEgressChain(id)
+	if err != nil {
+		egressChainWriteErr(w, err)
+		return
+	}
+	activeID, _, _ := pg.ActiveEgressChainID()
+	writeJSON(w, 200, egressChainDTOOf(rec, rec.ID == activeID))
+}
+
+// requireEgressRunnerSupport refuses chain configuration when the configured
+// runner does not advertise egress chain support. In sandbox-off mode there is
+// no runner to gate.
+func (s *Server) requireEgressRunnerSupport(w http.ResponseWriter) bool {
+	if s == nil || s.sandboxMode != sandbox.ModeRequired || s.sandboxClient == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := s.sandboxClient.Health(ctx)
+	if err != nil {
+		writeErr(w, 503, "runner unavailable; cannot verify egress chain support")
+		return false
+	}
+	if !h.EgressChain {
+		writeErr(w, 409, "the configured runner does not support egress chains")
+		return false
+	}
+	return true
+}
+
 func egressChainInput(req egressChainWriteReq, existing *db.EgressChainRecord) (db.EgressChainInput, error) {
 	in := db.EgressChainInput{
 		Name: req.Name, Hops: req.Hops, ResolveMode: req.ResolveMode,
@@ -185,6 +225,9 @@ func (s *Server) egressChainCreate(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	if !s.requireEgressRunnerSupport(w) {
+		return
+	}
 	var req egressChainWriteReq
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -206,6 +249,9 @@ func (s *Server) egressChainCreate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) egressChainUpdate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
+		return
+	}
+	if !s.requireEgressRunnerSupport(w) {
 		return
 	}
 	id, ok := pathInt(r, "id")
@@ -257,6 +303,9 @@ func (s *Server) egressChainDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) egressChainActivate(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
+		return
+	}
+	if !s.requireEgressRunnerSupport(w) {
 		return
 	}
 	id, ok := pathInt(r, "id")
@@ -327,9 +376,26 @@ func (s *Server) runEgressChainCheck(ctx context.Context, pg *db.DB, rec db.Egre
 	var res sandbox.ChainCheckResult
 	viaRunner := false
 	if s != nil && s.sandboxMode == sandbox.ModeRequired {
+		// Prefer probing an actual task proxy: it runs the chain in the
+		// container network (including a kill-switch gateway), not on the
+		// runner host.
+		if taskChecker, ok := s.sandboxClient.(interface {
+			CheckTaskEgress(context.Context, string) (sandbox.ChainCheckResult, error)
+		}); ok && taskChecker != nil && pg != nil {
+			if ids, err := pg.TasksUsingEgressChain(ctx, rec.ID); err == nil {
+				for _, tid := range ids {
+					tres, terr := taskChecker.CheckTaskEgress(ctx, strconv.FormatInt(tid, 10))
+					if terr == nil {
+						res = tres
+						viaRunner = true
+						break
+					}
+				}
+			}
+		}
 		if checker, ok := s.sandboxClient.(interface {
 			CheckEgress(context.Context, sandbox.ExecEgress) (sandbox.ChainCheckResult, error)
-		}); ok && checker != nil {
+		}); !viaRunner && ok && checker != nil {
 			viaRunner = true
 			var callErr error
 			res, callErr = checker.CheckEgress(ctx, egress)

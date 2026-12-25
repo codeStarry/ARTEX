@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -639,7 +640,10 @@ func TestDockerProxyEgressChainRequiresImageCapability(t *testing.T) {
 }
 
 func TestDockerKillSwitchUsesGatewayNetwork(t *testing.T) {
-	f := &captureDocker{chainNet: true, imageLabels: map[string]string{LabelEgressChainCapability: "1"}}
+	f := &captureDocker{chainNet: true, imageLabels: map[string]string{
+		LabelEgressChainCapability:   "1",
+		LabelEgressGatewayCapability: "1",
+	}}
 	b, _ := newCaptureBackend(t, f, "")
 	eg := &ExecEgress{Chain: &EgressChain{
 		Hops:        []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080"}},
@@ -657,14 +661,24 @@ func TestDockerKillSwitchUsesGatewayNetwork(t *testing.T) {
 	if !strings.Contains(proxyChain, ChainGatewayName("t1")) || strings.Contains(proxyChain, "jump.example") {
 		t.Fatalf("task proxy must point only at the gateway, got %q", proxyChain)
 	}
-	f.mu.Lock()
-	gateways := append([][]string(nil), f.gateways...)
-	f.mu.Unlock()
+	// The target-scope never-list covers the internal chain network, so the
+	// proxy's policy cannot be asked to reach the gateway/Tor on other ports.
+	if never := envValue(proxies[0], "ARTEX_NEVER_CIDRS"); !strings.Contains(never, "172.32.9.0/24") {
+		t.Fatalf("never-list %q lacks the chain network", never)
+	}
+	gateways := f.gatewaySnapshot()
 	if len(gateways) != 1 {
 		t.Fatalf("gateways = %d, want 1", len(gateways))
 	}
-	if got := envValue(gateways[0], EnvEgressChain); !strings.Contains(got, "jump.example:1080") {
+	if got := envValue(gateways[0].Env, EnvEgressChain); !strings.Contains(got, "jump.example:1080") {
 		t.Fatalf("gateway did not get the configured chain: %q", got)
+	}
+	if gateways[0].Labels[LabelComponent] != ComponentChainGateway || gateways[0].Labels[LabelTask] != "t1" {
+		t.Fatalf("gateway labels = %v, want the task chain gateway labels", gateways[0].Labels)
+	}
+	if gateways[0].NetworkMode != DefaultChainNet || len(gateways[0].PortBindings) != 0 || gateways[0].PublishAll {
+		t.Fatalf("gateway host config = network=%q ports=%v publishAll=%v, want internal chain-net and no host ports",
+			gateways[0].NetworkMode, gateways[0].PortBindings, gateways[0].PublishAll)
 	}
 	// The proxy joins the internal chain network, never the egress network.
 	connects := f.networkConnects()
@@ -681,6 +695,240 @@ func TestDockerKillSwitchUsesGatewayNetwork(t *testing.T) {
 	}
 	if !slices.Contains(removed, "proxy-1") || !slices.Contains(removed, "gateway-1") {
 		t.Fatalf("removed containers = %v, want proxy and gateway", removed)
+	}
+	tc := b.tasks["t1"]
+	if tc.proxyID != "" || tc.gatewayID != "" {
+		t.Fatalf("StopEgress left tracked containers proxy=%q gateway=%q", tc.proxyID, tc.gatewayID)
+	}
+}
+
+func TestDockerGatewayImageCapabilityRequired(t *testing.T) {
+	proxyLabels := map[string]string{LabelEgressChainCapability: "1"}
+	gatewayLabels := map[string]string{
+		LabelEgressChainCapability:   "1",
+		LabelEgressGatewayCapability: "1",
+	}
+	cases := []struct {
+		name  string
+		setup func(*captureDocker)
+		want  string
+	}{
+		{
+			name: "missing label",
+			setup: func(f *captureDocker) {
+				f.imageLabelsByName = map[string]map[string]string{
+					DefaultProxyImage:   proxyLabels,
+					DefaultGatewayImage: {LabelEgressChainCapability: "1"},
+				}
+			},
+			want: "does not advertise " + LabelEgressGatewayCapability + "=1",
+		},
+		{
+			name: "uninspectable image",
+			setup: func(f *captureDocker) {
+				f.imageLabelsByName = map[string]map[string]string{
+					DefaultProxyImage:   proxyLabels,
+					DefaultGatewayImage: gatewayLabels,
+				}
+				f.imageInspectStatus = map[string]int{DefaultGatewayImage: http.StatusNotFound}
+			},
+			want: "cannot be inspected (HTTP 404)",
+		},
+		{
+			name: "invalid inspect JSON",
+			setup: func(f *captureDocker) {
+				f.imageLabelsByName = map[string]map[string]string{
+					DefaultProxyImage:   proxyLabels,
+					DefaultGatewayImage: gatewayLabels,
+				}
+				f.imageInspectBody = map[string]string{DefaultGatewayImage: "not-json"}
+			},
+			want: "invalid JSON",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &captureDocker{chainNet: true}
+			tc.setup(f)
+			b, _ := newCaptureBackend(t, f, "")
+			const secret = "gateway-capability-secret-0001"
+			eg := &ExecEgress{Chain: &EgressChain{
+				Hops:        []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080", Username: "u", Password: secret}},
+				ResolveMode: "remote",
+				KillSwitch:  true,
+			}}
+			_, err := b.ensureTaskCaptureEgress(context.Background(), "t1", []string{"allowed.example"}, nil, nil, nil, eg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), LabelEgressGatewayCapability) {
+				t.Fatalf("error = %v, want refusal containing %q and the gateway label", err, tc.want)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked the hop credential: %v", err)
+			}
+			if got := f.gatewaySnapshot(); len(got) != 0 {
+				t.Fatalf("gateway created despite failed image capability check: %+v", got)
+			}
+			if proxies, _, _ := f.snapshot(); len(proxies) != 0 {
+				t.Fatalf("proxy created despite failed gateway capability check: %d", len(proxies))
+			}
+			if connects := f.networkConnects(); len(connects) != 0 {
+				t.Fatalf("network connects = %v, want none", connects)
+			}
+		})
+	}
+}
+
+func TestDockerKillSwitchProxyFailureRemovesGateway(t *testing.T) {
+	f := &captureDocker{
+		chainNet: true,
+		imageLabels: map[string]string{
+			LabelEgressChainCapability:   "1",
+			LabelEgressGatewayCapability: "1",
+		},
+		proxyCreateStatus: http.StatusInternalServerError,
+	}
+	b, _ := newCaptureBackend(t, f, "")
+	eg := &ExecEgress{Chain: &EgressChain{
+		Hops:        []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080"}},
+		ResolveMode: "remote",
+		KillSwitch:  true,
+	}}
+	_, err := b.ensureTaskCaptureEgress(context.Background(), "t1", []string{"allowed.example"}, nil, nil, nil, eg)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("error = %v, want the proxy create failure", err)
+	}
+	if got := f.gatewaySnapshot(); len(got) != 1 {
+		t.Fatalf("gateways created = %d, want the gateway attempt before proxy failure", len(got))
+	}
+	_, _, removed := f.snapshot()
+	if !slices.Contains(removed, "gateway-1") || !slices.Contains(removed, ChainGatewayName("t1")) {
+		t.Fatalf("removed containers = %v, want the failed task's gateway removed by ID and name", removed)
+	}
+	if tc := b.tasks["t1"]; tc.gatewayID != "" || tc.proxyID != "" {
+		t.Fatalf("failed proxy creation left tracked containers proxy=%q gateway=%q", tc.proxyID, tc.gatewayID)
+	}
+}
+
+func TestDockerKillSwitchWithADBEndpointsFailsClosed(t *testing.T) {
+	f := &captureDocker{
+		chainNet: true,
+		imageLabels: map[string]string{
+			LabelEgressChainCapability:   "1",
+			LabelEgressGatewayCapability: "1",
+		},
+	}
+	b, _ := newCaptureBackend(t, f, "")
+	b.cfg.ADBAllowEndpoints = []netip.AddrPort{netip.MustParseAddrPort("172.22.0.1:5037")}
+	b.cfg.ADBSerial = "emulator-5554"
+	const secret = "adb-kill-switch-secret-0001"
+	eg := &ExecEgress{Chain: &EgressChain{
+		Hops:        []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080", Password: secret}},
+		ResolveMode: "remote",
+		KillSwitch:  true,
+	}}
+	_, err := b.ensureTaskCaptureEgress(context.Background(), "t1", []string{"allowed.example"}, nil, nil, nil, eg)
+	if err == nil || !strings.Contains(err.Error(), "ADB") || !strings.Contains(err.Error(), "kill_switch") {
+		t.Fatalf("error = %v, want an explicit ADB + kill_switch refusal", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaked the hop credential: %v", err)
+	}
+	if got := f.gatewaySnapshot(); len(got) != 0 {
+		t.Fatalf("gateway created despite ADB + kill_switch refusal: %+v", got)
+	}
+	if proxies, workers, _ := f.snapshot(); len(proxies) != 0 || len(workers) != 0 {
+		t.Fatalf("containers created despite refusal: proxies=%d workers=%d", len(proxies), len(workers))
+	}
+	if connects := f.networkConnects(); len(connects) != 0 {
+		t.Fatalf("network connects = %v, want none", connects)
+	}
+}
+
+func TestDockerInlineChainWithADBEndpointsStillAllowed(t *testing.T) {
+	f := &captureDocker{imageLabels: map[string]string{LabelEgressChainCapability: "1"}}
+	b, _ := newCaptureBackend(t, f, "")
+	b.cfg.ADBAllowEndpoints = []netip.AddrPort{netip.MustParseAddrPort("172.22.0.1:5037")}
+	b.cfg.ADBSerial = "emulator-5554"
+	eg := &ExecEgress{Chain: &EgressChain{
+		Hops:        []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080"}},
+		ResolveMode: "remote",
+		KillSwitch:  false,
+	}}
+	if _, err := b.ensureTaskCaptureEgress(context.Background(), "t1", []string{"allowed.example"}, nil, nil, nil, eg); err != nil {
+		t.Fatalf("inline chain with ADB endpoints refused: %v", err)
+	}
+	proxies, _, _ := f.snapshot()
+	if len(proxies) != 1 {
+		t.Fatalf("proxies = %d, want 1", len(proxies))
+	}
+	if got := envValue(proxies[0], EnvADBAllowEndpoints); got != "172.22.0.1:5037" {
+		t.Fatalf("%s = %q, want the exact ADB endpoint", EnvADBAllowEndpoints, got)
+	}
+	if got := envValue(proxies[0], EnvADBSerial); got != "emulator-5554" {
+		t.Fatalf("%s = %q, want emulator-5554", EnvADBSerial, got)
+	}
+	if got := envValue(proxies[0], EnvEgressChain); !strings.Contains(got, "jump.example:1080") {
+		t.Fatalf("proxy chain env = %q", got)
+	}
+	if got := f.gatewaySnapshot(); len(got) != 0 {
+		t.Fatalf("inline mode created a gateway: %+v", got)
+	}
+}
+
+func TestDialTargetADBEndpointBypassesChain(t *testing.T) {
+	pol, err := NewEgressPolicy("t1", nil, []string{"203.0.113.0/24"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Never = []netip.Prefix{netip.MustParsePrefix("172.22.0.0/16")}
+	pol.ADBEndpoints = []netip.AddrPort{netip.MustParseAddrPort("172.22.0.3:5037")}
+	pol.ADBSerial = "emulator-5554"
+	dead := closedAddr(t)
+	pol.Chain = &EgressChain{
+		Hops:        []EgressChainHop{{Type: EgressHopSOCKS5, Addr: dead}},
+		ResolveMode: EgressResolveRemote,
+	}
+	var dialed []string
+	pol.Dialer = func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	conn, addr, err := pol.DialTarget(context.Background(), "172.22.0.3", 5037, "socks5")
+	if err != nil {
+		t.Fatalf("ADB endpoint through the policy failed: %v", err)
+	}
+	_ = conn.Close()
+	if addr.String() != "172.22.0.3" || !slices.Equal(dialed, []string{"172.22.0.3:5037"}) {
+		t.Fatalf("ADB dial addr=%v dialed=%v, want the exact endpoint directly", addr, dialed)
+	}
+	// A normal target must still go through the chain and never the direct
+	// dialer when the hop is unreachable.
+	dialed = nil
+	if _, _, err := pol.DialTarget(context.Background(), "203.0.113.10", 443, "https-connect"); !errors.Is(err, ErrEgressChain) {
+		t.Fatalf("non-ADB target err = %v, want ErrEgressChain", err)
+	}
+	if len(dialed) != 0 {
+		t.Fatalf("non-ADB target fell back to the direct dialer: %v", dialed)
+	}
+}
+
+func TestDockerCheckTaskEgressProbesProxyContainer(t *testing.T) {
+	f := &captureDocker{
+		imageLabels: map[string]string{LabelEgressChainCapability: "1"},
+		probeStdout: `{"ok":true,"exit_ip":"203.0.113.10","latency_ms":12,"checked_at":"2026-12-25T00:00:00Z"}` + "\n",
+	}
+	b, _ := newCaptureBackend(t, f, "")
+	eg := &ExecEgress{Chain: &EgressChain{Hops: []EgressChainHop{{Type: "socks5", Addr: "jump.example:1080"}}}}
+	if _, err := b.ensureTaskCaptureEgress(context.Background(), "t1", []string{"allowed.example"}, nil, nil, nil, eg); err != nil {
+		t.Fatal(err)
+	}
+	res, err := b.CheckTaskEgress(context.Background(), "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK || res.ExitIP != "203.0.113.10" || res.CheckedAt.IsZero() {
+		t.Fatalf("probe result = %+v", res)
 	}
 }
 

@@ -369,3 +369,96 @@ func TestDeleteTreatsAbsentResourcesAsSuccess(t *testing.T) {
 		t.Fatal("Delete left the task in the map after proving every resource absent")
 	}
 }
+
+// StopEgress removes both the proxy and the chain gateway, keeps a failed
+// gateway tracked for retry, and still completes when the caller cancels.
+func TestStopEgressRemovesGatewayAndRetriesOnFailure(t *testing.T) {
+	f := &fakeDocker{}
+	var gatewayAttempts atomic.Int32
+	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/containers/gateway-1" && gatewayAttempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
+	tc.gatewayID = "gateway-1"
+
+	if err := b.StopEgress(context.Background(), "t1"); err == nil {
+		t.Fatal("StopEgress reported success although the gateway could not be removed")
+	}
+	if tc.gatewayID != "gateway-1" {
+		t.Fatalf("StopEgress cleared gatewayID after a failed removal: %q", tc.gatewayID)
+	}
+	if tc.proxyID != "" {
+		t.Fatalf("StopEgress kept proxyID after a successful removal: %q", tc.proxyID)
+	}
+	if !f.seen("DELETE /containers/proxy-1") || gatewayAttempts.Load() == 0 {
+		t.Fatalf("StopEgress skipped container removals: %v", f.calls)
+	}
+
+	// A cancelled caller must not turn the remaining cleanup into a no-op.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := b.StopEgress(ctx, "t1"); err != nil {
+		t.Fatalf("StopEgress retry with a cancelled context: %v", err)
+	}
+	if tc.gatewayID != "" {
+		t.Fatalf("StopEgress retry left gatewayID set: %q", tc.gatewayID)
+	}
+	if !f.seen("DELETE /containers/artex-chain-gw-t1") {
+		t.Fatalf("StopEgress retry did not remove the gateway by name: %v", f.calls)
+	}
+}
+
+// Delete removes the chain gateway too, retains it when its removal fails so
+// a retry can finish, and removes it for idle cleanup (deleteTask with a
+// generation) just like a normal Delete.
+func TestDeleteRemovesGatewayAndRetriesOnFailure(t *testing.T) {
+	f := &fakeDocker{}
+	var gatewayAttempts atomic.Int32
+	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/containers/gateway-1" && gatewayAttempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
+	tc.gatewayID = "gateway-1"
+
+	if err := b.Delete(context.Background(), "t1"); err == nil {
+		t.Fatal("Delete reported success although the gateway could not be removed")
+	}
+	if b.tasks["t1"] != tc || tc.gatewayID != "gateway-1" {
+		t.Fatalf("Delete lost the gateway needed for a cleanup retry: task=%v gatewayID=%q", b.tasks["t1"] == tc, tc.gatewayID)
+	}
+	if gatewayAttempts.Load() == 0 || !f.seen("DELETE /containers/artex-chain-gw-t1") {
+		t.Fatalf("Delete did not remove the gateway by ID and name: %v", f.calls)
+	}
+	if err := b.Delete(context.Background(), "t1"); err != nil {
+		t.Fatalf("Delete retry: %v", err)
+	}
+	if b.tasks["t1"] != nil || tc.gatewayID != "" {
+		t.Fatalf("Delete retry left the task or gateway tracked: task=%v gatewayID=%q", b.tasks["t1"], tc.gatewayID)
+	}
+}
+
+func TestDeleteIdleRemovesGateway(t *testing.T) {
+	f := &fakeDocker{}
+	b := newFakeDockerBackend(t, f)
+	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
+	tc.generation = "worker-idle-1"
+	tc.gatewayID = "gateway-1"
+
+	if err := b.deleteTask(context.Background(), "t1", "worker-idle-1"); err != nil {
+		t.Fatalf("idle deleteTask: %v", err)
+	}
+	if !f.seen("DELETE /containers/gateway-1") || !f.seen("DELETE /containers/artex-chain-gw-t1") {
+		t.Fatalf("idle cleanup skipped the gateway: %v", f.calls)
+	}
+	if b.tasks["t1"] != nil {
+		t.Fatal("idle cleanup left the task tracked")
+	}
+}

@@ -394,8 +394,12 @@ ignores the capture state.
 
 ### Egress chain (optional)
 
-Settings → Egress chain configures an ordered chain of SOCKS5, HTTP CONNECT and Tor hops
-(`0051_egress_chain.sql`). With a chain configured, every target dial of the task egress proxy
+Settings → Egress chain configures an ordered chain of SOCKS5 and HTTP CONNECT hops
+(`0051_egress_chain.sql`). Tor hops are an optional experimental extension (see below). The core
+release is the Docker sandbox backend with SOCKS5/HTTP chains; the Kubernetes backend is
+explicitly unsupported and fails closed (its runner does not advertise `EgressChain`, rejects
+chain requests with 409, and the panel refuses to send one). With a chain configured, every target
+dial of the task egress proxy
 (`HTTP CONNECT`, plain HTTP and SOCKS5) goes through `EgressPolicy.DialTarget` and the
 `ChainDialer`: a failed hop returns `chain_error` and there is no direct fallback. Hop credentials
 are stored sealed (`egress_chains.hops`) and are never returned by the API.
@@ -405,19 +409,44 @@ are stored sealed (`egress_chains.hops`) and are never returned by the API.
   exit-resolved address cannot run locally. The UI marks this relaxation explicitly.
 - `resolve_mode=local`: the existing scope check and DNS pinning run in the proxy and the pinned
   IP is handed to the chain.
+- `tor` hops are an optional experimental extension: one SOCKS5 hop with no authentication that
+  always forces remote resolution. The operator runs the `artex-tor` compose service (`tor`
+  profile); the runner does not create Tor per task, and Tor end-to-end verification is not a
+  release blocker.
 - ADB endpoints keep their exact SOCKS5 platform exception and do not enter the target chain.
 - `ARTEX_EGRESS_CHAIN` carries the validated chain JSON to `artex-egress-proxy`; the runner
   rebuilds the proxy when the chain or check configuration changes and refuses a proxy image that
   does not advertise `org.artex.egress.chain=1`.
+- Kill-switch mode creates one `artex-chain-gw-<task>` gateway per task. Before creating it the
+  runner inspects `ARTEX_EGRESS_GATEWAY_IMAGE` and requires `org.artex.egress.gateway=1`; a
+  missing label, an uninspectable image or malformed image JSON fails closed with a clear error
+  and **no gateway container is created**. The gateway is removed when the task is deleted,
+  when `POST /v1/tasks/{id}/egress/stop` runs (health failure), when a paused/idle task is reaped,
+  when `Recover` finds a gateway left by an earlier runner, and when a proxy creation attempt
+  fails after the gateway was created. A failed removal keeps the tracked gateway ID so the
+  cleanup can be retried.
 - `require_healthy` blocks exec/MCP until a fresh exit-IP check passes (results older than two
   check intervals are unhealthy). Checks run on the runner (`POST /v1/egress/check`) and can be
   triggered manually or by the periodic scheduler; `artex-egress-proxy --probe` prints one JSON
   result without starting a listener.
 - `kill_switch=true`: the task proxy joins only the internal `chain-net` and reaches a per-task
   chain gateway (`artex-chain-gw-<task>`), which is the only task container on `egress-net`. The
-  gateway runs the configured chain and has no direct fallback. See
-  `docs/egress-chain-implementation.md` for the remaining rollout items (panel target runtime,
-  Kubernetes parity).
+  gateway runs the configured chain and has no direct fallback. Kubernetes parity is out of scope
+  for this release and remains fail closed; see `docs/egress-chain-implementation.md`.
+- ADB endpoints and `kill_switch=true` cannot be combined in the Docker backend: the kill-switch
+  task proxy has routes only to the internal task/chain networks and no route to the host/LAN ADB
+  endpoint, so the exact SOCKS5 ADB exception cannot be kept without bypassing the chain or
+  widening the network. The runner fails closed with an explicit error instead of silently
+  dropping ADB; use an inline chain (`kill_switch=false`) when `ARTEX_ADB_ENDPOINTS` is set.
+  Inline mode keeps the exact ADB endpoint exception outside the target chain.
+- Docker bridge networks do not provide a per-port ACL between containers on `chain-net`. The
+  managed gateway listens only on its HTTP CONNECT (`3128`) and SOCKS5 (`1080`) ports, the
+  operator-managed Tor container only on its SOCKS port, no host ports are published, and the
+  chain network's subnet and bridge gateway are in every task proxy's never-list so target scope
+  cannot ask the proxy to reach them. The task proxy container can still reach any listening port
+  of another container on `chain-net` at the network layer; strictly restricting proxy→gateway/Tor
+  traffic to those destination ports requires host-level `DOCKER-USER`/iptables rules (or the
+  Kubernetes NetworkPolicy equivalent). The runner does not claim to enforce that port-level ACL.
 
 ### Operator Scope Writers & Archive Restore Semantics
 

@@ -1431,6 +1431,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/proxy-pool/{id}/activate", perm.Authenticated, s.proxyPoolActivate)
 	s.handle(mux, "POST /api/proxy-pool/{id}/check", perm.Authenticated, s.proxyPoolCheck)
 	s.handle(mux, "GET /api/egress/chains", perm.Authenticated, s.egressChainList)
+	s.handle(mux, "GET /api/egress/chains/{id}", perm.Authenticated, s.egressChainGet)
 	s.handle(mux, "POST /api/egress/chains", perm.Authenticated, s.egressChainCreate)
 	s.handle(mux, "PUT /api/egress/chains/{id}", perm.Authenticated, s.egressChainUpdate)
 	s.handle(mux, "DELETE /api/egress/chains/{id}", perm.Authenticated, s.egressChainDelete)

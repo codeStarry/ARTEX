@@ -1254,6 +1254,23 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 			}
 			return
 		}
+		// A task whose configured egress chain is missing, disabled or
+		// unhealthy must not start. The same check gates exec/MCP later; this
+		// preflight stops the task before its first command.
+		if e.m != nil && e.m.pg != nil {
+			if _, err := loadTaskExecEgress(e.m.pg, t.ID); err != nil {
+				log.Printf("[sandbox] refusing to start task %s: egress chain unhealthy/preflight failed: %v", t.ID, err)
+				_ = e.pause(t.ID, fmt.Errorf("egress chain unhealthy: %w", err))
+				if t.Store != nil {
+					_, _ = t.Store.AppendActivity(db.Activity{
+						Kind:    "system",
+						IsError: true,
+						Summary: "egress chain unhealthy (ARTEX_SANDBOX=required): task paused before start",
+					})
+				}
+				return
+			}
+		}
 	} else if e.sandboxMode == sandbox.ModeOff && t.Store != nil {
 		_, _ = t.Store.AppendActivity(db.Activity{
 			Kind:    "system",

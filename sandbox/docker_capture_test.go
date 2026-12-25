@@ -7,12 +7,15 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,24 +30,41 @@ import (
 // noCaptureSubnet leaves the capture network out of the network list and
 // openCaptureNet reports it as not internal.
 type captureDocker struct {
-	mu              sync.Mutex
-	proxies         [][]string // Env of each proxy create
-	proxyExtraHosts [][]string
-	workers         []captureWorker
-	removed         []string
-	connects        []string // network of each connect call
-	workerID        int
-	noCaptureSubnet bool
-	openCaptureNet  bool
-	imageLabels     map[string]string
-	chainNet        bool
-	gateways        [][]string
+	mu                 sync.Mutex
+	proxies            [][]string // Env of each proxy create
+	proxyExtraHosts    [][]string
+	workers            []captureWorker
+	removed            []string
+	connects           []string // network of each connect call
+	workerID           int
+	gatewayID          int
+	noCaptureSubnet    bool
+	openCaptureNet     bool
+	imageLabels        map[string]string
+	imageLabelsByName  map[string]map[string]string
+	imageInspectStatus map[string]int
+	imageInspectBody   map[string]string
+	chainNet           bool
+	gateways           [][]string
+	gatewaySpecs       []captureGateway
+	probeStdout        string
+	proxyCreateStatus  int
 }
 
 type captureWorker struct {
 	Binds      []string
 	Labels     map[string]string
 	ExtraHosts []string
+}
+
+type captureGateway struct {
+	Image        string
+	Env          []string
+	Labels       map[string]string
+	NetworkMode  string
+	PortBindings map[string]any
+	PublishAll   bool
+	ExtraHosts   []string
 }
 
 func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,14 +98,34 @@ func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": false, "Labels": map[string]string{}})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/images/") && strings.HasSuffix(p, "/json"):
-		_ = json.NewEncoder(w).Encode(map[string]any{"Config": map[string]any{"Labels": f.imageLabels}})
+		image := strings.TrimSuffix(strings.TrimPrefix(p, "/images/"), "/json")
+		if decoded, err := url.PathUnescape(image); err == nil {
+			image = decoded
+		}
+		if code := f.imageInspectStatus[image]; code != 0 {
+			w.WriteHeader(code)
+			return
+		}
+		if body, ok := f.imageInspectBody[image]; ok {
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		labels := f.imageLabels
+		if specific, ok := f.imageLabelsByName[image]; ok {
+			labels = specific
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"Config": map[string]any{"Labels": labels}})
 	case r.Method == http.MethodPost && p == "/containers/create":
 		var spec struct {
+			Image      string
 			Env        []string
 			Labels     map[string]string
 			HostConfig struct {
-				Binds      []string
-				ExtraHosts []string
+				Binds           []string
+				ExtraHosts      []string
+				NetworkMode     string         `json:"NetworkMode"`
+				PortBindings    map[string]any `json:"PortBindings"`
+				PublishAllPorts bool           `json:"PublishAllPorts"`
 			}
 		}
 		_ = json.NewDecoder(r.Body).Decode(&spec)
@@ -99,12 +139,35 @@ func (f *captureDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.HasPrefix(r.URL.Query().Get("name"), "artex-chain-gw-") {
 			f.gateways = append(f.gateways, spec.Env)
-			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "gateway-1"})
+			f.gatewaySpecs = append(f.gatewaySpecs, captureGateway{
+				Image:        spec.Image,
+				Env:          slices.Clone(spec.Env),
+				Labels:       spec.Labels,
+				NetworkMode:  spec.HostConfig.NetworkMode,
+				PortBindings: spec.HostConfig.PortBindings,
+				PublishAll:   spec.HostConfig.PublishAllPorts,
+				ExtraHosts:   slices.Clone(spec.HostConfig.ExtraHosts),
+			})
+			f.gatewayID++
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": fmt.Sprintf("gateway-%d", f.gatewayID)})
+			return
+		}
+		if strings.HasPrefix(r.URL.Query().Get("name"), "artex-egress-") && f.proxyCreateStatus != 0 {
+			w.WriteHeader(f.proxyCreateStatus)
 			return
 		}
 		f.proxies = append(f.proxies, spec.Env)
 		f.proxyExtraHosts = append(f.proxyExtraHosts, spec.HostConfig.ExtraHosts)
 		_ = json.NewEncoder(w).Encode(map[string]string{"Id": "proxy-1"})
+	case r.Method == http.MethodPost && strings.HasPrefix(p, "/containers/") && strings.HasSuffix(p, "/exec"):
+		_ = json.NewEncoder(w).Encode(map[string]string{"Id": "probe-1"})
+	case r.Method == http.MethodPost && p == "/exec/probe-1/start":
+		payload := []byte(f.probeStdout)
+		hdr := make([]byte, 8)
+		hdr[0] = 1
+		binary.BigEndian.PutUint32(hdr[4:], uint32(len(payload)))
+		_, _ = w.Write(hdr)
+		_, _ = w.Write(payload)
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/containers/"):
 		f.mu.Lock()
 		f.removed = append(f.removed, strings.TrimPrefix(p, "/containers/"))
@@ -127,6 +190,12 @@ func (f *captureDocker) networkConnects() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.connects)
+}
+
+func (f *captureDocker) gatewaySnapshot() []captureGateway {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.gatewaySpecs)
 }
 
 // envValue is the value of name in a container Env, "" when it is not set.

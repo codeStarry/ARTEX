@@ -12,7 +12,6 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/google/uuid"
 )
@@ -351,10 +350,15 @@ func sharedBrowserArgNonEmpty(v any) bool {
 // blocks non-scope IPs, IMDS, loopback, RFC1918, non-scope domains, and
 // dangerous schemes like file:// or chrome://).
 func sandboxCheckBrowserInput(ctx context.Context, toolName string, raw json.RawMessage) error {
-	info, _ := agent.ResolveSandboxRunInfo(ctx)
-	policy, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
-	if err != nil {
-		return fmt.Errorf("invalid task egress policy: %w", err)
+	if _, ok := agent.ResolveSandboxRunInfo(ctx); !ok {
+		return fmt.Errorf("browser egress denied: missing task egress policy")
+	}
+	// SandboxEgressPolicy carries the task's egress chain and refreshes the
+	// scope/deny/chain state, so a remote-resolution chain is not resolved
+	// locally by CheckURL.
+	policy := agent.SandboxEgressPolicy(ctx)
+	if policy == nil {
+		return fmt.Errorf("browser egress denied: missing task egress policy")
 	}
 	urls := extractBrowserInputURLs(toolName, raw)
 	for _, u := range urls {
